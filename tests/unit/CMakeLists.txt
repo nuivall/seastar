@@ -565,6 +565,12 @@ seastar_add_test (scheduling_group_nesting
 seastar_add_test (timer
   SOURCES timer_test.cc)
 
+seastar_add_test (sim_workload
+  KIND CUSTOM
+  SOURCES sim_workload.cc
+  LIBRARIES seastar_private
+  RUN_ARGS --sim-mode deterministic --sim-seed 1 -c 2 --fibers 4 --iterations 50)
+
 seastar_add_test (uname
   KIND BOOST
   SOURCES uname_test.cc)
