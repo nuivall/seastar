@@ -24,6 +24,7 @@
 #include <seastar/core/smp.hh>
 #include <seastar/util/log.hh>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -186,8 +187,8 @@ void configure(config cfg) {
     global_config = std::move(cfg);
     internal::current_mode = global_config.mode;
     if (active()) {
-        sim_logger.info("decision source active: seed={} intensity={} fault_probability={}",
-                global_config.seed, global_config.intensity, global_config.fault_probability);
+        sim_logger.info("decision source active: seed={} chaos={} fault_probability={}",
+                global_config.seed, global_config.chaos, global_config.fault_probability);
     }
 }
 
@@ -222,31 +223,20 @@ bool fault(std::string_view name) noexcept {
     return fire;
 }
 
-bool should_preempt() noexcept {
-    if (deterministic()) {
-        // Without a task quota timer, preempt after a decided number of
-        // tasks, 1..128 (64 on average), on top of the perturbation.
-        static thread_local unsigned left = 0;
-        if (left == 0) {
-            left = 1 + decide(stream::preempt, 128);
-        }
-        if (--left == 0) {
-            return true;
-        }
-    }
-    return chance(stream::preempt, 0.1 * global_config.intensity);
+bool should_shuffle() noexcept {
+    return chance(stream::tasks, global_config.chaos);
 }
 
 bool should_skip_smp_poll() noexcept {
-    return chance(stream::smp, 0.5 * global_config.intensity);
+    return chance(stream::smp, 0.5 * global_config.chaos);
 }
 
 bool should_skip_io_poll() noexcept {
-    return chance(stream::io, 0.5 * global_config.intensity);
+    return chance(stream::io, 0.5 * global_config.chaos);
 }
 
 std::chrono::nanoseconds timer_jitter() noexcept {
-    if (!chance(stream::timers, 0.25 * global_config.intensity)) {
+    if (!chance(stream::timers, 0.25 * global_config.chaos)) {
         return {};
     }
     // Log-uniform up to the maximum, so short and long delays are both
@@ -259,6 +249,19 @@ std::chrono::nanoseconds timer_jitter() noexcept {
     unsigned b = decide(stream::timers, bits + 1);
     uint64_t v = b == 0 ? 0 : decide(stream::timers, uint64_t(1) << (b - 1)) + (uint64_t(1) << (b - 1));
     return std::chrono::nanoseconds(std::min<uint64_t>(v, max_ns));
+}
+
+namespace {
+
+int64_t decide_preempt_countdown() noexcept {
+    // Log-uniform, from 1 up to 2^16 preemption checks at chaos 0 and up to
+    // 2^5 at chaos 1: short quotas explore interleavings inside tight
+    // loops, long ones let work make progress.
+    unsigned max_bits = 17 - unsigned(11 * std::clamp(global_config.chaos, 0.0, 1.0));
+    unsigned bits = decide(stream::preempt, max_bits);
+    return int64_t(1) + int64_t(decide(stream::preempt, uint64_t(1) << bits));
+}
+
 }
 
 std::chrono::nanoseconds io_latency() noexcept {
@@ -629,4 +632,38 @@ void pacer::stop(unsigned shard) noexcept {
     }
 }
 
+}
+
+#ifdef SEASTAR_SIM_PREEMPT
+
+namespace seastar::internal {
+
+bool sim_preempt_expired() noexcept {
+    if (!sim::active() || !local_engine) {
+        sim_preempt_countdown() = INT64_MAX;
+        return monitor_need_preempt();
+    }
+    // Like the task quota timer, preemption stays requested until the
+    // reactor resets the preemption monitor, which starts a new countdown
+    // (start_preempt_countdown()): code relies on need_preempt() staying
+    // true once it returned true.
+    sim_preempt_countdown() = 0;
+    if (sim::deterministic()) {
+        // Only the sim backend can request preemption cheaply; the aio and
+        // io_uring backends re-arm the high resolution timer to do it.
+        engine().force_poll();
+    }
+    return true;
+}
+
+}
+
+#endif
+
+void seastar::sim::internal::start_preempt_countdown() noexcept {
+#ifdef SEASTAR_SIM_PREEMPT
+    if (deterministic()) {
+        seastar::internal::sim_preempt_countdown() = decide_preempt_countdown();
+    }
+#endif
 }

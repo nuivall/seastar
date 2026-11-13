@@ -211,21 +211,22 @@ struct reactor_options : public program_options::option_group {
     program_options::value<unsigned> heapprof;
     /// Ignore SIGINT (for gdb).
     program_options::value<> no_handle_interrupt;
-    /// Exploratory testing: decision source mode (`off`, `chaos` or
+    /// Exploratory testing: decision source mode (`off` or
     /// `deterministic`).
     ///
-    /// In `chaos` mode task order, preemption points, cross-shard and I/O
-    /// delivery and timer expiry are perturbed by seeded decisions.  In
-    /// `deterministic` mode the process additionally runs on virtual time,
-    /// with synchronous storage I/O and one shard running at a time, so a
-    /// run is reproducible from its seed.
+    /// In `deterministic` mode the process runs on virtual time, with
+    /// synchronous storage I/O and one shard running at a time, and task
+    /// order, preemption points, cross-shard and I/O delivery, timer expiry
+    /// and fault injection are decided from a seed (or a recorded tape), so
+    /// a run is reproducible.
     ///
     /// Default: off.
     program_options::value<std::string> sim_mode;
     /// Seed of the decision source.  Default: random.
     program_options::value<unsigned> sim_seed;
-    /// Scales all perturbation probabilities, in [0, 1].  Default: 0.5.
-    program_options::value<double> sim_intensity;
+    /// Chaos level: scales the perturbation probabilities, in [0, 1].
+    /// Default: 0.5.
+    program_options::value<double> sim_chaos;
     /// Probability that a fault point fires, in [0, 1].  Default: 0.
     program_options::value<double> sim_fault_probability;
     /// Upper bound of the delay added to an armed timer, in microseconds.

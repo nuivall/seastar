@@ -579,6 +579,13 @@ const preemption_monitor*& get_need_preempt_var() noexcept {
     static thread_local const preemption_monitor* g_need_preempt = &bootstrap_preemption_monitor;
     return g_need_preempt;
 }
+
+#ifdef SEASTAR_SIM_PREEMPT
+int64_t& sim_preempt_countdown() noexcept {
+    static thread_local int64_t countdown = INT64_MAX;
+    return countdown;
+}
+#endif
 #endif
 
 void set_need_preempt_var(const preemption_monitor* np) {
@@ -1214,6 +1221,9 @@ void reactor::set_bypass_fsync(bool value) {
 
 void
 reactor::reset_preemption_monitor() {
+    if (sim::active()) [[unlikely]] {
+        sim::internal::start_preempt_countdown();
+    }
     return _backend->reset_preemption_monitor();
 }
 
@@ -2804,9 +2814,6 @@ bool reactor::task_queue::run_tasks() {
         SEASTAR_REACTOR_TRACE(task_end, _id, _tasks_processed);
         ++_tasks_processed;
         ++r._global_tasks_processed;
-        if (sim::active() && sim::should_preempt()) [[unlikely]] {
-            r.request_preemption();
-        }
         // check at end of loop, to allow at least one task to run
         if (internal::scheduler_need_preempt()) {
             if (_q.size() <= r._cfg.max_task_backlog) {
@@ -2833,6 +2840,9 @@ bool reactor::task_queue::run_tasks() {
 namespace {
 
 void sim_shuffle(task*& t, circular_buffer<task*>& q) {
+    if (!sim::should_shuffle()) {
+        return;
+    }
     auto& to_swap = q[sim::decide(sim::stream::tasks, q.size())];
     std::swap(to_swap, t);
 }
@@ -3500,6 +3510,7 @@ int reactor::do_run() {
     const noncopyable_function<bool()> pure_check_for_work = [this] () {
         return pure_poll_once() || have_more_tasks();
     };
+    sim::internal::start_preempt_countdown();
     const bool deterministic = sim::deterministic();
     if (deterministic) {
         sim::internal::pacer::start(_id);
@@ -4172,9 +4183,9 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , heapprof(*this, "heapprof", program_options::unused{})
 #endif
     , no_handle_interrupt(*this, "no-handle-interrupt", "ignore SIGINT (for gdb)")
-    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, chaos, deterministic)")
+    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, deterministic)")
     , sim_seed(*this, "sim-seed", {}, "seed of the decision source (default: random)")
-    , sim_intensity(*this, "sim-intensity", 0.5, "scales all perturbation probabilities, in [0, 1]")
+    , sim_chaos(*this, "sim-chaos", 0.5, "deterministic mode: chaos level, scales the perturbation probabilities, in [0, 1]")
     , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
     , sim_max_timer_jitter_us(*this, "sim-max-timer-jitter-us", 20000, "upper bound of the delay added to an armed timer")
     , sim_tape_out(*this, "sim-tape-out", {}, "record decisions to <path>.<shard>")
@@ -4503,8 +4514,6 @@ static void configure_sim(const reactor_options& opts) {
     auto mode = opts.sim_mode.get_value();
     if (mode == "off") {
         cfg.mode = sim::mode::off;
-    } else if (mode == "chaos") {
-        cfg.mode = sim::mode::chaos;
     } else if (mode == "deterministic") {
 #ifdef SEASTAR_SIM_CLOCK
         cfg.mode = sim::mode::deterministic;
@@ -4512,10 +4521,10 @@ static void configure_sim(const reactor_options& opts) {
         throw std::invalid_argument("--sim-mode deterministic needs seastar built with Seastar_SIM_CLOCK=ON");
 #endif
     } else {
-        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, chaos, deterministic", mode));
+        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, deterministic", mode));
     }
     cfg.seed = opts.sim_seed ? opts.sim_seed.get_value() : std::random_device{}();
-    cfg.intensity = opts.sim_intensity.get_value();
+    cfg.chaos = opts.sim_chaos.get_value();
     cfg.fault_probability = opts.sim_fault_probability.get_value();
     cfg.max_timer_jitter = std::chrono::microseconds(opts.sim_max_timer_jitter_us.get_value());
     if (opts.sim_tape_out) {

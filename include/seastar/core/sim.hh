@@ -39,10 +39,11 @@ namespace seastar::sim {
 
 enum class mode : uint8_t {
     off,           ///< production; no decisions are taken
-    chaos,         ///< decisions perturb a normal, real-time run
-    /// In addition to the decisions, the process runs on virtual time,
-    /// storage I/O and blocking syscalls complete synchronously, and
-    /// shards run one at a time, so a run is reproducible from its seed.
+    /// The process runs on virtual time, storage I/O and blocking
+    /// syscalls complete synchronously, shards run one at a time, and
+    /// every choice -- including the chaos perturbations, see
+    /// config::chaos -- is a decision, so a run is reproducible from its
+    /// seed or tape.
     deterministic,
 };
 
@@ -63,8 +64,11 @@ enum class stream : uint8_t {
 struct config {
     sim::mode mode = mode::off;
     uint64_t seed = 0;
-    /// Scales all perturbation probabilities, in [0, 1].
-    double intensity = 0.5;
+    /// Chaos level, in [0, 1]: scales the probabilities of the
+    /// perturbations (task order, preemption, delayed cross-shard and I/O
+    /// delivery, timer jitter).  0 still runs deterministically, with the
+    /// least perturbation.
+    double chaos = 0.5;
     /// Probability that a fault point fires, in [0, 1].
     double fault_probability = 0;
     /// Upper bound of the delay added to an armed timer.
@@ -114,7 +118,7 @@ uint64_t next(stream s) noexcept;
 bool fault(std::string_view name) noexcept;
 
 // Choice points used by the reactor.
-bool should_preempt() noexcept;
+bool should_shuffle() noexcept;
 bool should_skip_smp_poll() noexcept;
 bool should_skip_io_poll() noexcept;
 std::chrono::nanoseconds timer_jitter() noexcept;
@@ -140,6 +144,12 @@ namespace internal {
 
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
+
+/// Starts the countdown of preemption checks after which need_preempt()
+/// reports preemption on this shard (see seastar::internal::
+/// sim_preempt_countdown()); called whenever the reactor resets the
+/// preemption monitor.  No-op unless the decision source is active.
+void start_preempt_countdown() noexcept;
 
 /// Deterministic mode: lets one shard run at a time.
 ///

@@ -565,6 +565,12 @@ seastar_add_test (scheduling_group_nesting
 seastar_add_test (timer
   SOURCES timer_test.cc)
 
+seastar_add_test (sim_bugs
+  KIND CUSTOM
+  SOURCES sim_bugs.cc
+  LIBRARIES seastar_private
+  RUN_ARGS -c 3 --bug preempt --rounds 10)
+
 seastar_add_test (sim_workload
   KIND CUSTOM
   SOURCES sim_workload.cc

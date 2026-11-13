@@ -21,6 +21,7 @@
 
 #pragma once
 #include <atomic>
+#include <cstdint>
 
 namespace seastar {
 
@@ -46,6 +47,22 @@ inline const preemption_monitor*& get_need_preempt_var() noexcept {
 
 void set_need_preempt_var(const preemption_monitor* pm);
 
+#ifdef SEASTAR_SIM_PREEMPT
+// In the deterministic mode of seastar::sim there is no task quota timer;
+// instead, preemption is due after a decided number of preemption checks.
+// This counts the checks left; it never runs out in other modes.
+#ifdef SEASTAR_BUILD_SHARED_LIBS
+int64_t& sim_preempt_countdown() noexcept;
+#else
+inline int64_t& sim_preempt_countdown() noexcept {
+    static thread_local int64_t countdown = INT64_MAX;
+    return countdown;
+}
+#endif
+// Called when the countdown runs out; decides the next one.
+bool sim_preempt_expired() noexcept;
+#endif
+
 inline
 bool
 monitor_need_preempt() noexcept {
@@ -65,6 +82,11 @@ monitor_need_preempt() noexcept {
 
 inline bool need_preempt() noexcept {
 #ifndef SEASTAR_DEBUG
+#ifdef SEASTAR_SIM_PREEMPT
+    if (--internal::sim_preempt_countdown() <= 0) [[unlikely]] {
+        return internal::sim_preempt_expired();
+    }
+#endif
     return internal::monitor_need_preempt();
 #else
     return true;

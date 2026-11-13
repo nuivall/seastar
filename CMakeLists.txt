@@ -1032,6 +1032,10 @@ endif ()
 
 if (Seastar_SIM_CLOCK)
   list (APPEND Seastar_PRIVATE_COMPILE_DEFINITIONS SEASTAR_SIM_CLOCK)
+  # need_preempt() is inline, so its deterministic-mode countdown must be
+  # compiled into the application too.
+  target_compile_definitions (seastar
+    PUBLIC SEASTAR_SIM_PREEMPT)
 endif ()
 
 if (Seastar_DEBUG_ALLOCATIONS)
