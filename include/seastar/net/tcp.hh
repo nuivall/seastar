@@ -407,7 +407,13 @@ private:
                 }
             }
         };
-        static isn_secret _isn_secret;
+        // Created on first use rather than during static initialization, so
+        // that programs not using the native stack draw no random numbers
+        // before main().
+        static const isn_secret& get_isn_secret() {
+            static isn_secret secret;
+            return secret;
+        }
         tcp_seq get_isn();
         circular_buffer<typename InetTraits::l4packet> _packetq;
         bool _poll_active = false;
@@ -2082,7 +2088,7 @@ tcp_seq tcp<InetTraits>::tcb::get_isn() {
     conn_info[2] = (_local_port << 16) + _foreign_port;
     auto md5 = internal::crypto::make_md5_hasher();
     md5.update(conn_info, sizeof(conn_info));
-    md5.update(_isn_secret.key, sizeof(_isn_secret.key));
+    md5.update(get_isn_secret().key, sizeof(get_isn_secret().key));
     auto digest = md5.finalize();
     uint32_t seq;
     std::memcpy(&seq, digest.data.data(), sizeof(seq));
@@ -2136,9 +2142,6 @@ void tcp<InetTraits>::connection::shutdown_connect() {
         close_write();
     }
 }
-
-template <typename InetTraits>
-typename tcp<InetTraits>::tcb::isn_secret tcp<InetTraits>::tcb::_isn_secret;
 
 }
 
