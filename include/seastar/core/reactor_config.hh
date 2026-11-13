@@ -232,10 +232,15 @@ struct reactor_options : public program_options::option_group {
     /// Upper bound of the delay added to an armed timer, in microseconds.
     /// Default: 20000.
     program_options::value<unsigned> sim_max_timer_jitter_us;
-    /// Record decisions to `<path>.<shard>`.
-    program_options::value<std::string> sim_tape_out;
-    /// Replay decisions from `<path>.<shard>`.
-    program_options::value<std::string> sim_tape_in;
+    /// Reproduce the run described by a repro file: implies
+    /// `--sim-mode deterministic` and takes the seed and parameters from
+    /// the file, fails if this is a different build or the run does not end
+    /// with the recorded per-shard decision hashes.
+    program_options::value<std::string> sim_repro;
+    /// Write a repro file of this run on exit.
+    program_options::value<std::string> sim_repro_out;
+    /// Log every decision to `<path>.<shard>` (for debugging and fuzzers).
+    program_options::value<std::string> sim_decision_log;
 
     /// \cond internal
     std::string _argv0;

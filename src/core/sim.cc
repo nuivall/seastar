@@ -29,11 +29,16 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <vector>
 
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -86,45 +91,34 @@ struct generator {
 
 constexpr size_t stream_count = size_t(stream::count_);
 
-struct tape_record {
-    uint8_t stream;
-    uint64_t value;
-};
+const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule"};
+static_assert(std::size(stream_names) == stream_count);
 
 class shard_source {
     std::vector<generator> _gens;
+    std::array<uint64_t, stream_count> _drawn{};
+    // (stream, index) -> value
+    std::map<std::pair<uint8_t, uint64_t>, uint64_t> _overrides;
     summary _summary;
-    std::FILE* _tape_out = nullptr;
-    std::vector<tape_record> _tape_in;
-    size_t _tape_pos = 0;
-    bool _diverged = false;
-    unsigned _shard;
+    std::FILE* _log = nullptr;
 
 public:
-    explicit shard_source(unsigned shard) : _shard(shard) {
+    explicit shard_source(unsigned shard) {
         uint64_t base = global_config.seed;
         for (size_t i = 0; i < stream_count; ++i) {
             uint64_t x = base ^ (uint64_t(shard) << 32) ^ (uint64_t(i) << 56);
             _gens.emplace_back(splitmix64(x));
         }
-        if (!global_config.tape_out.empty()) {
-            auto name = global_config.tape_out + "." + std::to_string(shard);
-            _tape_out = std::fopen(name.c_str(), "wb");
-            if (!_tape_out) {
-                sim_logger.error("cannot open tape {} for writing", name);
+        for (auto& o : global_config.overrides) {
+            if (o.shard == shard) {
+                _overrides[{uint8_t(o.s), o.index}] = o.value;
             }
         }
-        if (!global_config.tape_in.empty()) {
-            auto name = global_config.tape_in + "." + std::to_string(shard);
-            std::FILE* f = std::fopen(name.c_str(), "rb");
-            if (!f) {
-                sim_logger.error("cannot open tape {} for reading", name);
-            } else {
-                tape_record r;
-                while (std::fread(&r.stream, 1, 1, f) == 1 && std::fread(&r.value, 8, 1, f) == 1) {
-                    _tape_in.push_back(r);
-                }
-                std::fclose(f);
+        if (!global_config.decision_log.empty()) {
+            auto name = global_config.decision_log + "." + std::to_string(shard);
+            _log = std::fopen(name.c_str(), "wb");
+            if (!_log) {
+                sim_logger.error("cannot open decision log {} for writing", name);
             }
         }
     }
@@ -134,28 +128,25 @@ public:
     }
 
     void finish() noexcept {
-        if (_tape_out) {
-            std::fclose(_tape_out);
-            _tape_out = nullptr;
+        if (_log) {
+            std::fclose(_log);
+            _log = nullptr;
         }
     }
 
     uint64_t next(stream s) noexcept {
+        // Always draw, so an override changes only its own decision.
         uint64_t v = _gens[size_t(s)]();
-        if (_tape_pos < _tape_in.size() && !_diverged) {
-            auto& r = _tape_in[_tape_pos++];
-            if (r.stream == uint8_t(s)) {
-                v = r.value;
-            } else {
-                _diverged = true;
-                sim_logger.warn("shard {}: replay diverged at decision {}: tape has stream {}, run asked for stream {}",
-                        _shard, _tape_pos - 1, r.stream, uint8_t(s));
+        auto index = _drawn[size_t(s)]++;
+        if (!_overrides.empty()) {
+            if (auto it = _overrides.find({uint8_t(s), index}); it != _overrides.end()) {
+                v = it->second;
             }
         }
-        if (_tape_out) {
+        if (_log) {
             uint8_t st = uint8_t(s);
-            std::fwrite(&st, 1, 1, _tape_out);
-            std::fwrite(&v, 8, 1, _tape_out);
+            std::fwrite(&st, 1, 1, _log);
+            std::fwrite(&v, 8, 1, _log);
         }
         ++_summary.decisions;
         uint64_t h = _summary.hash ^ (v + (uint64_t(s) << 1));
@@ -183,9 +174,159 @@ double unit(uint64_t v) noexcept {
 
 }
 
+namespace {
+
+// The build id of the executable, and a digest of the build ids of the
+// libraries it loaded, in load order: a repro only holds for the same
+// executable and libraries.
+std::string build_ids() {
+    std::string ids;
+    dl_iterate_phdr([] (dl_phdr_info* info, size_t, void* data) -> int {
+        auto& out = *static_cast<std::string*>(data);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            auto& ph = info->dlpi_phdr[i];
+            if (ph.p_type != PT_NOTE) {
+                continue;
+            }
+            auto p = reinterpret_cast<const char*>(info->dlpi_addr + ph.p_vaddr);
+            auto end = p + ph.p_memsz;
+            while (p + sizeof(ElfW(Nhdr)) <= end) {
+                auto nh = reinterpret_cast<const ElfW(Nhdr)*>(p);
+                auto name = p + sizeof(*nh);
+                auto desc = name + ((nh->n_namesz + 3) & ~3u);
+                if (nh->n_type == NT_GNU_BUILD_ID && nh->n_namesz == 4 && std::string_view(name, 3) == "GNU") {
+                    if (!out.empty()) {
+                        out += ",";
+                    }
+                    for (unsigned j = 0; j < nh->n_descsz; ++j) {
+                        out += fmt::format("{:02x}", uint8_t(desc[j]));
+                    }
+                }
+                p = desc + ((nh->n_descsz + 3) & ~3u);
+            }
+        }
+        return 0;
+    }, &ids);
+    auto comma = ids.find(',');
+    if (comma == std::string::npos) {
+        return ids;
+    }
+    uint64_t digest = 0;
+    for (char c : std::string_view(ids).substr(comma + 1)) {
+        uint64_t x = digest ^ uint8_t(c);
+        digest = splitmix64(x);
+    }
+    return fmt::format("{}+libs:{:016x}", ids.substr(0, comma), digest);
+}
+
+void write_repro_header() {
+    auto f = std::fopen(global_config.repro_out.c_str(), "w");
+    if (!f) {
+        throw std::runtime_error(fmt::format("cannot write repro file {}", global_config.repro_out));
+    }
+    std::fprintf(f, "# seastar sim repro: run with --sim-repro <this file>\n");
+    std::fprintf(f, "build-id %s\n", build_ids().c_str());
+    std::fprintf(f, "seed %lu\n", global_config.seed);
+    std::fprintf(f, "chaos %a\n", global_config.chaos);
+    std::fprintf(f, "fault-probability %a\n", global_config.fault_probability);
+    std::fprintf(f, "max-timer-jitter-us %ld\n", long(global_config.max_timer_jitter.count()));
+    std::fprintf(f, "max-io-latency-us %ld\n", long(global_config.max_io_latency.count()));
+    std::fprintf(f, "clock-read-cost-ns %ld\n", long(global_config.clock_read_cost.count()));
+    for (auto& o : global_config.overrides) {
+        std::fprintf(f, "override %u %s %lu %016lx\n", o.shard, stream_names[size_t(o.s)], o.index, o.value);
+    }
+    std::fclose(f);
+}
+
+}
+
+config load_repro(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        throw std::invalid_argument(fmt::format("cannot read repro file {}", path));
+    }
+    config cfg;
+    cfg.mode = mode::deterministic;
+    std::string line;
+    unsigned lineno = 0;
+    bool have_build = false, have_seed = false;
+    while (std::getline(in, line)) {
+        ++lineno;
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        std::istringstream ls(line);
+        std::string key;
+        ls >> key;
+        auto bad = [&] {
+            return std::invalid_argument(fmt::format("{}:{}: malformed line: {}", path, lineno, line));
+        };
+        if (key == "build-id") {
+            std::string ids;
+            ls >> ids;
+            if (ids != build_ids()) {
+                throw std::invalid_argument(fmt::format("{}: written by a different build ({}), this is {}",
+                        path, ids, build_ids()));
+            }
+            have_build = true;
+        } else if (key == "seed") {
+            ls >> cfg.seed;
+            have_seed = true;
+        } else if (key == "chaos" || key == "fault-probability") {
+            std::string v;
+            ls >> v;
+            (key == "chaos" ? cfg.chaos : cfg.fault_probability) = std::strtod(v.c_str(), nullptr);
+        } else if (key == "max-timer-jitter-us") {
+            long v;
+            ls >> v;
+            cfg.max_timer_jitter = std::chrono::microseconds(v);
+        } else if (key == "max-io-latency-us") {
+            long v;
+            ls >> v;
+            cfg.max_io_latency = std::chrono::microseconds(v);
+        } else if (key == "clock-read-cost-ns") {
+            long v;
+            ls >> v;
+            cfg.clock_read_cost = std::chrono::nanoseconds(v);
+        } else if (key == "override") {
+            config::decision_override o;
+            std::string name, value;
+            ls >> o.shard >> name >> o.index >> value;
+            auto it = std::find(std::begin(stream_names), std::end(stream_names), name);
+            if (it == std::end(stream_names) || value.empty()) {
+                throw bad();
+            }
+            o.s = stream(it - std::begin(stream_names));
+            o.value = std::stoull(value, nullptr, 16);
+            cfg.overrides.push_back(o);
+        } else if (key == "expect") {
+            config::expectation e;
+            std::string hash;
+            ls >> e.shard >> e.decisions >> hash;
+            if (hash.empty()) {
+                throw bad();
+            }
+            e.hash = std::stoull(hash, nullptr, 16);
+            cfg.expectations.push_back(e);
+        } else {
+            throw bad();
+        }
+        if (ls.fail()) {
+            throw bad();
+        }
+    }
+    if (!have_build || !have_seed) {
+        throw std::invalid_argument(fmt::format("{}: missing build-id or seed", path));
+    }
+    return cfg;
+}
+
 void configure(config cfg) {
     global_config = std::move(cfg);
     internal::current_mode = global_config.mode;
+    if (active() && !global_config.repro_out.empty()) {
+        write_repro_header();
+    }
     if (active()) {
         sim_logger.info("decision source active: seed={} chaos={} fault_probability={}",
                 global_config.seed, global_config.chaos, global_config.fault_probability);
@@ -280,12 +421,30 @@ summary local_summary() noexcept {
 }
 
 void finish_shard() noexcept {
-    if (!local_source) {
+    if (!active()) {
         return;
     }
-    auto s = local_source->get_summary();
+    auto s = local_source ? local_source->get_summary() : summary{};
+    unsigned shard = this_shard_id();
     sim_logger.info("shard summary: decisions={} hash={:016x}", s.decisions, s.hash);
-    local_source->finish();
+    if (local_source) {
+        local_source->finish();
+    }
+    for (auto& e : global_config.expectations) {
+        if (e.shard == shard && (e.decisions != s.decisions || e.hash != s.hash)) {
+            sim_logger.error("shard {}: the run did not reproduce: it ended with decisions={} hash={:016x},"
+                    " the repro file expects decisions={} hash={:016x}", shard, s.decisions, s.hash, e.decisions, e.hash);
+            std::abort();
+        }
+    }
+    if (!global_config.repro_out.empty()) {
+        static std::mutex mtx;
+        std::lock_guard g(mtx);
+        if (auto f = std::fopen(global_config.repro_out.c_str(), "a")) {
+            std::fprintf(f, "expect %u %lu %016lx\n", shard, s.decisions, s.hash);
+            std::fclose(f);
+        }
+    }
 }
 
 // ---- Virtual time ----------------------------------------------------------
@@ -559,7 +718,7 @@ void pacer::start(unsigned shard) noexcept {
     auto& st = state();
     std::unique_lock lk(st.mtx);
     if (st.running.empty()) {
-        st.expected = smp::count;
+        st.expected = this_smp_shard_count();
         st.running.assign(st.expected, false);
         st.parked.assign(st.expected, -1);
         st.woken.assign(st.expected, false);

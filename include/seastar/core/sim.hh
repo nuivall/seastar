@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /// \file
 /// Seeded decision source for exploratory testing.
@@ -32,8 +33,12 @@
 /// Every nondeterministic choice the runtime makes for testing purposes
 /// (task order, preemption points, cross-shard and I/O delivery, timer
 /// jitter, fault injection) is taken from a per-shard decision source.
-/// The source is driven by a seed, can record its decisions to a tape and
-/// replay them, so a failing run can be reproduced.
+/// The decisions follow from a seed.  A run is reproduced by a repro file
+/// (see load_repro()), which holds the seed and parameters of the run, the
+/// build it ran on, the decision count and hash each shard ended with, and
+/// optionally overrides of single decisions (used by fuzzers).  Replaying
+/// it checks the build and the final hashes, so a repro that does not
+/// reproduce fails loudly.
 
 namespace seastar::sim {
 
@@ -43,7 +48,7 @@ enum class mode : uint8_t {
     /// syscalls complete synchronously, shards run one at a time, and
     /// every choice -- including the chaos perturbations, see
     /// config::chaos -- is a decision, so a run is reproducible from its
-    /// seed or tape.
+    /// seed (and overrides).
     deterministic,
 };
 
@@ -73,10 +78,28 @@ struct config {
     double fault_probability = 0;
     /// Upper bound of the delay added to an armed timer.
     std::chrono::microseconds max_timer_jitter{20000};
-    /// If not empty, decisions are recorded to <tape_out>.<shard>.
-    std::string tape_out;
-    /// If not empty, decisions are replayed from <tape_in>.<shard>.
-    std::string tape_in;
+    /// If not empty, every decision is logged to <decision_log>.<shard>, as
+    /// (stream: uint8, value: uint64) records; for debugging and fuzzers.
+    std::string decision_log;
+    /// If not empty, a repro file of the run is written here on exit.
+    std::string repro_out;
+    /// The n-th decision of a stream on a shard takes this value instead
+    /// of the generated one.
+    struct decision_override {
+        unsigned shard;
+        stream s;
+        uint64_t index;
+        uint64_t value;
+    };
+    std::vector<decision_override> overrides;
+    /// Per-shard decision count and hash the run must end with (from a
+    /// repro file); a mismatch is a fatal error.
+    struct expectation {
+        unsigned shard;
+        uint64_t decisions;
+        uint64_t hash;
+    };
+    std::vector<expectation> expectations;
     /// Deterministic mode: virtual time spent by each clock read on a
     /// shard, so that time always moves forward.
     std::chrono::nanoseconds clock_read_cost{100};
@@ -94,6 +117,21 @@ extern mode current_mode;
 
 /// Configures the decision source; must be called before reactors start.
 void configure(config cfg);
+
+/// Reads a repro file into a deterministic-mode configuration.  Throws if
+/// the file is malformed or was written by a different build.  Format, one
+/// item per line:
+///
+///     build-id <hex>             of each loaded object, in load order
+///     seed <n>
+///     chaos <x>
+///     fault-probability <x>
+///     max-timer-jitter-us <n>
+///     max-io-latency-us <n>
+///     clock-read-cost-ns <n>
+///     override <shard> <stream> <index> <value>
+///     expect <shard> <decisions> <hash>
+config load_repro(const std::string& path);
 const config& get_config() noexcept;
 
 inline bool active() noexcept {
@@ -131,7 +169,8 @@ struct summary {
 };
 summary local_summary() noexcept;
 
-/// Flushes the tape and logs the summary of this shard.
+/// Logs the summary of this shard, checks it against the expectation of
+/// a repro file and appends it to the repro file being written.
 void finish_shard() noexcept;
 
 /// Deterministic mode: virtual monotonic time in nanoseconds.

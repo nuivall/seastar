@@ -89,7 +89,7 @@ future<> fiber(unsigned id, unsigned iterations) {
             local_digest.event(id, 1, 0);
             break;
         case 2: {
-            auto to = rng() % smp::count;
+            auto to = rng() % this_smp_shard_count();
             auto r = co_await smp::submit_to(to, [] { return ++received; });
             local_digest.event(id, 2, to * 1000000 + r);
             break;
@@ -140,7 +140,7 @@ int main(int ac, char** av) {
             });
         });
         digest total;
-        for (unsigned s = 0; s < smp::count; ++s) {
+        for (unsigned s = 0; s < this_smp_shard_count(); ++s) {
             auto [h, n] = co_await smp::submit_to(s, [] { return std::make_pair(local_digest.h, local_digest.events); });
             total.add(h);
             total.events += n;

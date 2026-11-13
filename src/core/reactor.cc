@@ -4188,8 +4188,9 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , sim_chaos(*this, "sim-chaos", 0.5, "deterministic mode: chaos level, scales the perturbation probabilities, in [0, 1]")
     , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
     , sim_max_timer_jitter_us(*this, "sim-max-timer-jitter-us", 20000, "upper bound of the delay added to an armed timer")
-    , sim_tape_out(*this, "sim-tape-out", {}, "record decisions to <path>.<shard>")
-    , sim_tape_in(*this, "sim-tape-in", {}, "replay decisions from <path>.<shard>")
+    , sim_repro(*this, "sim-repro", {}, "reproduce the run described by a repro file (implies --sim-mode deterministic)")
+    , sim_repro_out(*this, "sim-repro-out", {}, "write a repro file of this run on exit")
+    , sim_decision_log(*this, "sim-decision-log", {}, "log every decision to <path>.<shard>")
 {
 }
 
@@ -4510,6 +4511,25 @@ unsigned smp::adjust_max_networking_aio_io_control_blocks(unsigned network_iocbs
 }
 
 static void configure_sim(const reactor_options& opts) {
+    if (opts.sim_repro) {
+#ifndef SEASTAR_SIM_CLOCK
+        throw std::invalid_argument("--sim-repro needs seastar built with Seastar_SIM_CLOCK=ON");
+#endif
+        if (opts.sim_seed || !opts.sim_chaos.defaulted() || !opts.sim_fault_probability.defaulted()
+                || !opts.sim_max_timer_jitter_us.defaulted()) {
+            throw std::invalid_argument("--sim-repro takes the seed and parameters from the repro file;"
+                    " remove --sim-seed, --sim-chaos, --sim-fault-probability and --sim-max-timer-jitter-us");
+        }
+        auto cfg = sim::load_repro(opts.sim_repro.get_value());
+        if (opts.sim_repro_out) {
+            cfg.repro_out = opts.sim_repro_out.get_value();
+        }
+        if (opts.sim_decision_log) {
+            cfg.decision_log = opts.sim_decision_log.get_value();
+        }
+        sim::configure(std::move(cfg));
+        return;
+    }
     sim::config cfg;
     auto mode = opts.sim_mode.get_value();
     if (mode == "off") {
@@ -4527,11 +4547,11 @@ static void configure_sim(const reactor_options& opts) {
     cfg.chaos = opts.sim_chaos.get_value();
     cfg.fault_probability = opts.sim_fault_probability.get_value();
     cfg.max_timer_jitter = std::chrono::microseconds(opts.sim_max_timer_jitter_us.get_value());
-    if (opts.sim_tape_out) {
-        cfg.tape_out = opts.sim_tape_out.get_value();
+    if (opts.sim_repro_out) {
+        cfg.repro_out = opts.sim_repro_out.get_value();
     }
-    if (opts.sim_tape_in) {
-        cfg.tape_in = opts.sim_tape_in.get_value();
+    if (opts.sim_decision_log) {
+        cfg.decision_log = opts.sim_decision_log.get_value();
     }
     sim::configure(std::move(cfg));
 }
