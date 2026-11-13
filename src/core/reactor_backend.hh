@@ -287,6 +287,7 @@ protected:
 // (such as timers, signals, inter-thread notifications) into file descriptors
 // using mechanisms like timerfd, signalfd and eventfd respectively.
 class reactor_backend_epoll : public reactor_backend {
+protected:
     reactor& _r;
     std::atomic<bool> _highres_timer_pending = {};
     std::thread _task_quota_timer_thread;
@@ -300,7 +301,7 @@ class reactor_backend_epoll : public reactor_backend {
     file_desc _steady_clock_timer_reactor_thread;
     file_desc _steady_clock_timer_timer_thread;
     std::atomic<bool> _dying{false};
-private:
+protected:
     file_desc _epollfd;
     void task_quota_timer_thread_fn();
     future<> get_epoll_future(pollable_fd_state& fd, int event);
@@ -352,6 +353,39 @@ public:
     make_pollable_fd_state(file_desc fd, pollable_fd::speculation speculate) override;
 
     thread_pool* aio_thread_pool() noexcept override { return _storage_context.aio_thread_pool(); }
+};
+
+// Backend of the deterministic mode of seastar::sim.  Network file
+// descriptors are handled as in reactor_backend_epoll, but the high
+// resolution timer runs on virtual time, storage I/O is executed
+// synchronously and completes after a decided virtual latency, and going to
+// sleep parks the shard in the sim pacer, which advances virtual time.
+class reactor_backend_sim final : public reactor_backend_epoll {
+    struct pending_completion {
+        int64_t due;
+        uint64_t seq;
+        kernel_completion* desc;
+        ssize_t res;
+        bool operator>(const pending_completion& o) const noexcept {
+            return std::tie(due, seq) > std::tie(o.due, o.seq);
+        }
+    };
+    // Min-heap on (due, seq).
+    std::vector<pending_completion> _completions;
+    uint64_t _seq = 0;
+    int64_t _hrtimer_deadline;
+    bool complete_due_hrtimer();
+    bool complete_due_io();
+public:
+    explicit reactor_backend_sim(reactor& r);
+    virtual std::string_view get_backend_name() const override;
+    virtual bool reap_kernel_completions() override;
+    virtual bool kernel_submit_work() override;
+    virtual bool kernel_events_can_sleep() const override;
+    virtual void wait_and_process_events(const sigset_t* active_sigmask) override;
+    virtual void start_tick() override;
+    virtual void stop_tick() override;
+    virtual void arm_highres_timer(const ::itimerspec& ts) override;
 };
 
 class reactor_backend_aio : public reactor_backend {

@@ -174,6 +174,7 @@ private:
     friend class preempt_io_context;
     friend struct hrtimer_aio_completion;
     friend class reactor_backend_epoll;
+    friend class reactor_backend_sim;
     friend class reactor_backend_aio;
     friend class reactor_backend_uring;
     friend class reactor_backend_uring_base;

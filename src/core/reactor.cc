@@ -1554,6 +1554,10 @@ void cpu_stall_detector::generate_trace() {
 
 void
 reactor::update_blocked_reactor_notify_ms(std::chrono::milliseconds ms) {
+    if (sim::deterministic()) {
+        // The stall detector stays off; see reactor::configure().
+        return;
+    }
     auto cfg = _cpu_stall_detector->get_config();
     if (ms != cfg.threshold) {
         cfg.threshold = ms;
@@ -1640,6 +1644,11 @@ void reactor::configure(const reactor_options& opts) {
     _network_stack_ready = opts.network_stack.get_selected_candidate()(*opts.network_stack.get_selected_candidate_opts());
 
     auto blocked_time = opts.blocked_reactor_notify_ms.get_value() * 1ms;
+    if (sim::deterministic()) {
+        // Stall reports are driven by real-time signals, which would arrive
+        // at nondeterministic points.  A run on virtual time cannot stall.
+        blocked_time = std::chrono::hours(24 * 365);
+    }
     internal::cpu_stall_detector_config csdc;
     csdc.threshold = blocked_time;
     csdc.stall_detector_reports_per_minute = opts.blocked_reactor_reports_per_minute.get_value();
@@ -3146,6 +3155,11 @@ public:
 
 void
 reactor::wakeup() {
+    if (sim::deterministic()) [[unlikely]] {
+        // The shard may be parked in the pacer rather than asleep in the
+        // kernel.
+        sim::internal::pacer::wake(_id);
+    }
     if (!_sleeping.load(std::memory_order_relaxed)) {
         return;
     }
@@ -3486,7 +3500,15 @@ int reactor::do_run() {
     const noncopyable_function<bool()> pure_check_for_work = [this] () {
         return pure_poll_once() || have_more_tasks();
     };
+    const bool deterministic = sim::deterministic();
+    if (deterministic) {
+        sim::internal::pacer::start(_id);
+    }
     while (true) {
+        if (deterministic) [[unlikely]] {
+            // Let another shard run one iteration, chosen by decision.
+            sim::internal::pacer::yield(_id);
+        }
         _cpu_sched.run_some_tasks();
         if (_stopped) {
             break;
@@ -3550,14 +3572,24 @@ int reactor::do_run() {
     }
     _finished_running_tasks = true;
     sim::finish_shard();
-    _smp->arrive_at_event_loop_end();
-    if (_id == 0) {
-        _smp->join_all();
+    if (deterministic) {
+        sim::internal::pacer::stop(_id);
     }
+    _smp->arrive_at_event_loop_end();
     // To prevent ordering issues from rising, destroy the I/O queue explicitly at this point.
     // This is needed because the reactor is destroyed from the thread_local destructors. If
     // the I/O queue happens to use any other infrastructure that is also kept this way (for
     // instance, prometheus), we will not have any way to guarantee who is destroyed first.
+    if (deterministic) {
+        // The shards share I/O groups, which the last shard to let go of
+        // destroys; let go in shard order, before shard 0 joins the others.
+        sim::internal::startup_sequencer::enter(_id);
+        _io_queues.clear();
+        sim::internal::startup_sequencer::leave(_id);
+    }
+    if (_id == 0) {
+        _smp->join_all();
+    }
     _io_queues.clear();
     return _return;
 }
@@ -4140,7 +4172,7 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , heapprof(*this, "heapprof", program_options::unused{})
 #endif
     , no_handle_interrupt(*this, "no-handle-interrupt", "ignore SIGINT (for gdb)")
-    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, chaos)")
+    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, chaos, deterministic)")
     , sim_seed(*this, "sim-seed", {}, "seed of the decision source (default: random)")
     , sim_intensity(*this, "sim-intensity", 0.5, "scales all perturbation probabilities, in [0, 1]")
     , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
@@ -4473,8 +4505,14 @@ static void configure_sim(const reactor_options& opts) {
         cfg.mode = sim::mode::off;
     } else if (mode == "chaos") {
         cfg.mode = sim::mode::chaos;
+    } else if (mode == "deterministic") {
+#ifdef SEASTAR_SIM_CLOCK
+        cfg.mode = sim::mode::deterministic;
+#else
+        throw std::invalid_argument("--sim-mode deterministic needs seastar built with Seastar_SIM_CLOCK=ON");
+#endif
     } else {
-        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, chaos", mode));
+        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, chaos, deterministic", mode));
     }
     cfg.seed = opts.sim_seed ? opts.sim_seed.get_value() : std::random_device{}();
     cfg.intensity = opts.sim_intensity.get_value();
@@ -4745,6 +4783,11 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     }
 
     configure_sim(reactor_opts);
+    if (sim::deterministic()) {
+        // Never spin waiting for work: going idle is what advances virtual
+        // time.
+        reactor_cfg.max_poll_time = 0us;
+    }
 
     std::mutex mtx;
 
@@ -4774,6 +4817,14 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     std::barrier smp_queues_constructed(_shard_count);
     // We use shared_ptr since this thread can exit while other threads are still unlocking
     auto inited = std::make_shared<std::barrier<>>(_shard_count);
+    // In deterministic mode the shards go through each startup phase one at
+    // a time, in shard order; shard 0 is in its first phase already.
+    sim::internal::startup_sequencer::init(_shard_count);
+    auto arrive_and_wait = [] (auto& barrier, unsigned shard) {
+        sim::internal::startup_sequencer::leave(shard);
+        barrier.arrive_and_wait();
+        sim::internal::startup_sequencer::enter(shard);
+    };
 
     auto ioq_topology = std::move(resources.ioq_topology);
 
@@ -4828,7 +4879,11 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
 
     _all_event_loops_done.emplace(_shard_count);
 
-    seastar_logger.info("Reactor backend: {}", backend_selector);
+    if (sim::deterministic()) {
+        seastar_logger.info("Reactor backend: sim (--sim-mode deterministic)");
+    } else {
+        seastar_logger.info("Reactor backend: {}", backend_selector);
+    }
 
     _qs_owner = decltype(smp::_qs_owner){new smp_message_queue* [_shard_count], qs_deleter{_shard_count}};
 
@@ -4857,8 +4912,9 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     smp::_this_smp = this;
     for (i = 1; i < _shard_count; i++) {
         auto allocation = allocations[i];
-        create_thread([this, smp_tmain, inited, &reactors_registered, &smp_queues_constructed, &smp_opts, &reactor_opts, &reactors, hugepages_path, i, allocation, assign_io_queues, alloc_io_queues, thread_affinity, heapprof_sampling_rate, mbind, backend_selector, reactor_cfg, &mtx, &layout, use_transparent_hugepages, allocate_qs_owner, allocate_smp_queues, backend_configurator, &backend_configuration_initialized] {
+        create_thread([this, arrive_and_wait, smp_tmain, inited, &reactors_registered, &smp_queues_constructed, &smp_opts, &reactor_opts, &reactors, hugepages_path, i, allocation, assign_io_queues, alloc_io_queues, thread_affinity, heapprof_sampling_rate, mbind, backend_selector, reactor_cfg, &mtx, &layout, use_transparent_hugepages, allocate_qs_owner, allocate_smp_queues, backend_configurator, &backend_configuration_initialized] {
           try {
+            sim::internal::startup_sequencer::enter(i);
             // initialize thread_locals that are equal across all reacto threads of this smp instance
             smp::_tmain = smp_tmain;
             smp::_this_smp = this;
@@ -4889,7 +4945,7 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
             lowres_clock::update();
 
             backend_configurator->initialize_shard_configuration(i);
-            backend_configuration_initialized.arrive_and_wait();
+            arrive_and_wait(backend_configuration_initialized, i);
             auto reactor_config = backend_configurator->finalize_apply_shard_configuration(i, reactor_cfg);
 
             allocate_reactor(i, backend_selector, reactor_config);
@@ -4897,12 +4953,12 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
             alloc_io_queues(i);
             allocate_qs_owner(i);
             _qs = _qs_owner.get();
-            reactors_registered.arrive_and_wait();
+            arrive_and_wait(reactors_registered, i);
             allocate_smp_queues(i);
-            smp_queues_constructed.arrive_and_wait();
+            arrive_and_wait(smp_queues_constructed, i);
             start_all_queues();
             assign_io_queues(i);
-            inited->arrive_and_wait();
+            arrive_and_wait(*inited, i);
             engine().configure(reactor_opts);
             engine().do_run();
           } catch (const std::exception& e) {
@@ -4915,7 +4971,7 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     init_default_smp_service_group(0);
     lowres_clock::update();
 
-    backend_configuration_initialized.arrive_and_wait();
+    arrive_and_wait(backend_configuration_initialized, 0);
     auto reactor_config = backend_configurator->finalize_apply_shard_configuration(first_shard_id, reactor_cfg);
 
     try {
@@ -4938,14 +4994,14 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
 #endif
 
     allocate_qs_owner(0);
-    reactors_registered.arrive_and_wait();
+    arrive_and_wait(reactors_registered, 0);
     _qs = _qs_owner.get();
     allocate_smp_queues(0);
     _alien._qs = alien::instance::create_qs(reactors);
-    smp_queues_constructed.arrive_and_wait();
+    arrive_and_wait(smp_queues_constructed, 0);
     start_all_queues();
     assign_io_queues(0);
-    inited->arrive_and_wait();
+    arrive_and_wait(*inited, 0);
 
     engine().configure(reactor_opts);
 

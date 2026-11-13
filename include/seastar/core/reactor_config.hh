@@ -211,10 +211,14 @@ struct reactor_options : public program_options::option_group {
     program_options::value<unsigned> heapprof;
     /// Ignore SIGINT (for gdb).
     program_options::value<> no_handle_interrupt;
-    /// Exploratory testing: decision source mode (`off` or `chaos`).
+    /// Exploratory testing: decision source mode (`off`, `chaos` or
+    /// `deterministic`).
     ///
     /// In `chaos` mode task order, preemption points, cross-shard and I/O
-    /// delivery and timer expiry are perturbed by seeded decisions.
+    /// delivery and timer expiry are perturbed by seeded decisions.  In
+    /// `deterministic` mode the process additionally runs on virtual time,
+    /// with synchronous storage I/O and one shard running at a time, so a
+    /// run is reproducible from its seed.
     ///
     /// Default: off.
     program_options::value<std::string> sim_mode;

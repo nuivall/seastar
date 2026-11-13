@@ -21,12 +21,20 @@
 
 #include <seastar/core/sim.hh>
 #include <seastar/core/reactor.hh>
+#include <seastar/core/smp.hh>
 #include <seastar/util/log.hh>
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <vector>
+
+#include <dlfcn.h>
+#include <sys/time.h>
+#include <time.h>
 
 namespace seastar::sim {
 
@@ -215,6 +223,17 @@ bool fault(std::string_view name) noexcept {
 }
 
 bool should_preempt() noexcept {
+    if (deterministic()) {
+        // Without a task quota timer, preempt after a decided number of
+        // tasks, 1..128 (64 on average), on top of the perturbation.
+        static thread_local unsigned left = 0;
+        if (left == 0) {
+            left = 1 + decide(stream::preempt, 128);
+        }
+        if (--left == 0) {
+            return true;
+        }
+    }
     return chance(stream::preempt, 0.1 * global_config.intensity);
 }
 
@@ -242,6 +261,14 @@ std::chrono::nanoseconds timer_jitter() noexcept {
     return std::chrono::nanoseconds(std::min<uint64_t>(v, max_ns));
 }
 
+std::chrono::nanoseconds io_latency() noexcept {
+    auto max_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(global_config.max_io_latency).count();
+    if (max_ns <= 0) {
+        return {};
+    }
+    return std::chrono::nanoseconds(decide(stream::io, uint64_t(max_ns) + 1));
+}
+
 summary local_summary() noexcept {
     if (!local_source) {
         return {};
@@ -256,6 +283,350 @@ void finish_shard() noexcept {
     auto s = local_source->get_summary();
     sim_logger.info("shard summary: decisions={} hash={:016x}", s.decisions, s.hash);
     local_source->finish();
+}
+
+// ---- Virtual time ----------------------------------------------------------
+
+namespace {
+
+// Starts well after any plausible real CLOCK_MONOTONIC value, so switching
+// to virtual time never moves the monotonic clocks backwards.
+constexpr int64_t virtual_epoch = int64_t(1) << 56;
+std::atomic<int64_t> virtual_ns{virtual_epoch};
+
+// Only reactor threads advance virtual time; other threads (syscall
+// threads, alien threads) read it without advancing it, so they cannot
+// make the reactors' view of time depend on thread scheduling.
+bool advances_time() noexcept {
+    return local_engine != nullptr;
+}
+
+int64_t read_virtual_time() noexcept {
+    if (advances_time()) {
+        return virtual_ns.fetch_add(global_config.clock_read_cost.count(), std::memory_order_relaxed)
+                + global_config.clock_read_cost.count();
+    }
+    return virtual_ns.load(std::memory_order_relaxed);
+}
+
+}
+
+int64_t virtual_now() noexcept {
+    return virtual_ns.load(std::memory_order_relaxed);
+}
+
+void internal::advance_virtual_time(int64_t t) noexcept {
+    int64_t cur = virtual_ns.load(std::memory_order_relaxed);
+    while (cur < t && !virtual_ns.compare_exchange_weak(cur, t, std::memory_order_relaxed)) {
+    }
+}
+
+}
+
+#ifdef SEASTAR_SIM_CLOCK
+
+// In deterministic mode every clock read in the process -- std::chrono,
+// seastar's clocks, the application's own clocks -- returns virtual time.
+// These definitions override libc's for the whole executable.
+
+namespace {
+
+using clock_gettime_fn = int (*)(clockid_t, struct timespec*);
+
+clock_gettime_fn real_clock_gettime() noexcept {
+    static clock_gettime_fn fn = reinterpret_cast<clock_gettime_fn>(dlsym(RTLD_NEXT, "clock_gettime"));
+    return fn;
+}
+
+bool virtualized(clockid_t clk) noexcept {
+    switch (clk) {
+    case CLOCK_REALTIME:
+    case CLOCK_REALTIME_COARSE:
+    case CLOCK_MONOTONIC:
+    case CLOCK_MONOTONIC_COARSE:
+    case CLOCK_MONOTONIC_RAW:
+    case CLOCK_BOOTTIME:
+    case CLOCK_TAI:
+        return true;
+    default:
+        // CPU-time clocks measure real work; they feed metrics and the
+        // stall detector, not program logic.
+        return false;
+    }
+}
+
+int64_t virtual_clock_ns(clockid_t clk) noexcept {
+    int64_t mono = seastar::sim::read_virtual_time();
+    switch (clk) {
+    case CLOCK_REALTIME:
+    case CLOCK_REALTIME_COARSE:
+    case CLOCK_TAI:
+        return seastar::sim::global_config.start_time_ns + (mono - seastar::sim::virtual_epoch);
+    default:
+        return mono;
+    }
+}
+
+}
+
+extern "C" {
+
+[[gnu::visibility("default")]]
+int clock_gettime(clockid_t clk, struct timespec* ts) {
+    if (seastar::sim::deterministic() && virtualized(clk)) [[unlikely]] {
+        int64_t ns = virtual_clock_ns(clk);
+        ts->tv_sec = ns / 1000000000;
+        ts->tv_nsec = ns % 1000000000;
+        return 0;
+    }
+    return real_clock_gettime()(clk, ts);
+}
+
+[[gnu::visibility("default")]]
+int gettimeofday(struct timeval* tv, void* tz) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    tv->tv_sec = ts.tv_sec;
+    tv->tv_usec = ts.tv_nsec / 1000;
+    if (tz) {
+        static_cast<struct timezone*>(tz)->tz_minuteswest = 0;
+        static_cast<struct timezone*>(tz)->tz_dsttime = 0;
+    }
+    return 0;
+}
+
+[[gnu::visibility("default")]]
+time_t time(time_t* t) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    if (t) {
+        *t = ts.tv_sec;
+    }
+    return ts.tv_sec;
+}
+
+}
+
+#endif
+
+namespace seastar::sim::internal {
+
+// ---- Pacer -----------------------------------------------------------------
+
+namespace {
+
+struct pacer_state {
+    std::mutex mtx;
+    std::condition_variable cv;
+    // Shards that started and did not stop yet.
+    std::vector<bool> running;
+    // Parked shards and their deadlines.
+    std::vector<int64_t> parked;
+    // Shards woken while parked; they leave park() on their next turn.
+    std::vector<bool> woken;
+    unsigned turn = unsigned(-1);
+    unsigned started = 0;
+    unsigned expected = 0;
+};
+
+pacer_state& state() noexcept {
+    static pacer_state st;
+    return st;
+}
+
+// Picks the next shard to run.  Runnable shards are those running and not
+// parked (or parked but woken).  If none is runnable, time jumps to the
+// earliest deadline and the shards parked until then become runnable.
+// Must be called with st.mtx held.
+void pick_next(pacer_state& st) noexcept {
+    auto n = unsigned(st.running.size());
+    auto runnable = [&] (unsigned s) {
+        return st.running[s] && (st.parked[s] < 0 || st.woken[s]);
+    };
+    // Virtual time also moves while shards run (each clock read costs a
+    // little), so parked shards whose deadline passed become runnable.
+    auto now = virtual_ns.load(std::memory_order_relaxed);
+    for (unsigned s = 0; s < n; ++s) {
+        if (st.running[s] && st.parked[s] >= 0 && st.parked[s] <= now) {
+            st.woken[s] = true;
+        }
+    }
+    unsigned count = 0;
+    for (unsigned s = 0; s < n; ++s) {
+        count += runnable(s);
+    }
+    if (count == 0) {
+        int64_t earliest = pacer::no_deadline;
+        for (unsigned s = 0; s < n; ++s) {
+            if (st.running[s] && st.parked[s] >= 0) {
+                earliest = std::min(earliest, st.parked[s]);
+            }
+        }
+        if (earliest == pacer::no_deadline) {
+            // Every shard waits for something outside the simulation (the
+            // network, a signal); let them all wait for real.
+            st.turn = unsigned(-1);
+            st.cv.notify_all();
+            return;
+        }
+        advance_virtual_time(earliest);
+        now = virtual_ns.load(std::memory_order_relaxed);
+        for (unsigned s = 0; s < n; ++s) {
+            if (st.running[s] && st.parked[s] >= 0 && st.parked[s] <= now) {
+                st.woken[s] = true;
+                ++count;
+            }
+        }
+    }
+    // Decided by the shard holding the turn, so the pick is on its tape.
+    auto k = unsigned(decide(stream::schedule, count));
+    for (unsigned s = 0; s < n; ++s) {
+        if (runnable(s) && k-- == 0) {
+            st.turn = s;
+            break;
+        }
+    }
+    if (sim_logger.is_enabled(log_level::trace)) {
+        std::string parked;
+        for (unsigned s = 0; s < n; ++s) {
+            parked += fmt::format(" {}:{}{}", s, st.parked[s], st.woken[s] ? "w" : "");
+        }
+        sim_logger.trace("pacer: now={} turn={} parked:{}", now, st.turn, parked);
+    }
+    st.cv.notify_all();
+}
+
+void wait_turn(pacer_state& st, std::unique_lock<std::mutex>& lk, unsigned shard) noexcept {
+    st.cv.wait(lk, [&] {
+        // turn == -1: nobody is runnable; everyone waits for real events and
+        // a wake() picks the next turn.
+        return st.turn == shard;
+    });
+}
+
+}
+
+namespace {
+
+struct sequencer_state {
+    std::mutex mtx;
+    std::condition_variable cv;
+    unsigned shards = 1;
+    unsigned next = 0;
+};
+
+sequencer_state& sequencer() noexcept {
+    static sequencer_state st;
+    return st;
+}
+
+}
+
+void startup_sequencer::init(unsigned shards) noexcept {
+    if (!deterministic()) {
+        return;
+    }
+    auto& st = sequencer();
+    std::unique_lock lk(st.mtx);
+    st.shards = shards;
+    st.next = 0;
+}
+
+void startup_sequencer::enter(unsigned shard) noexcept {
+    if (!deterministic()) {
+        return;
+    }
+    auto& st = sequencer();
+    std::unique_lock lk(st.mtx);
+    st.cv.wait(lk, [&] { return st.next == shard; });
+}
+
+void startup_sequencer::leave(unsigned shard) noexcept {
+    if (!deterministic()) {
+        return;
+    }
+    auto& st = sequencer();
+    std::unique_lock lk(st.mtx);
+    st.next = (shard + 1) % st.shards;
+    st.cv.notify_all();
+}
+
+void pacer::start(unsigned shard) noexcept {
+    startup_sequencer::leave(shard);
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    if (st.running.empty()) {
+        st.expected = smp::count;
+        st.running.assign(st.expected, false);
+        st.parked.assign(st.expected, -1);
+        st.woken.assign(st.expected, false);
+    }
+    st.running[shard] = true;
+    if (++st.started == st.expected) {
+        pick_next(st);
+    }
+    wait_turn(st, lk, shard);
+}
+
+void pacer::yield(unsigned shard) noexcept {
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    pick_next(st);
+    wait_turn(st, lk, shard);
+}
+
+bool pacer::park(unsigned shard, int64_t deadline) noexcept {
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    st.parked[shard] = deadline;
+    st.woken[shard] = false;
+    pick_next(st);
+    if (st.turn == unsigned(-1)) {
+        // Nothing can happen in virtual time: every shard waits for an
+        // event from outside the simulation.  The caller waits for it for
+        // real and then calls resume().
+        return false;
+    }
+    wait_turn(st, lk, shard);
+    st.parked[shard] = -1;
+    st.woken[shard] = false;
+    return true;
+}
+
+void pacer::resume(unsigned shard) noexcept {
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    st.parked[shard] = -1;
+    st.woken[shard] = false;
+    if (st.turn == unsigned(-1)) {
+        // The first shard woken from outside takes the turn; which one that
+        // is depends on real timing, so the run stops being reproducible.
+        st.turn = shard;
+        return;
+    }
+    wait_turn(st, lk, shard);
+}
+
+void pacer::wake(unsigned shard) noexcept {
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    if (shard < st.parked.size() && st.parked[shard] >= 0) {
+        st.woken[shard] = true;
+    }
+    sim_logger.trace("pacer: wake {} (parked {})", shard, shard < st.parked.size() ? st.parked[shard] : -2);
+    if (st.turn == unsigned(-1) && st.started == st.expected) {
+        pick_next(st);
+    }
+}
+
+void pacer::stop(unsigned shard) noexcept {
+    auto& st = state();
+    std::unique_lock lk(st.mtx);
+    st.running[shard] = false;
+    st.parked[shard] = -1;
+    if (st.turn == shard) {
+        pick_next(st);
+    }
 }
 
 }

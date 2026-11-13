@@ -22,6 +22,8 @@
 #pragma once
 
 #include "syscall_work_queue.hh"
+#include <seastar/core/future.hh>
+#include <seastar/core/sim.hh>
 
 namespace seastar {
 
@@ -65,6 +67,11 @@ public:
     template <typename T, typename Func>
     future<T> submit(internal::thread_pool_submit_reason reason, Func func) noexcept {
         metrics.record_reason(reason);
+        if (sim::deterministic()) [[unlikely]] {
+            // Run on the reactor thread, so the result does not depend on
+            // when another thread gets to it.
+            return futurize_invoke(std::move(func));
+        }
         return inter_thread_wq.submit<T>(std::move(func));
     }
     uint64_t count(internal::thread_pool_submit_reason r) const { return metrics.count_for(r); }

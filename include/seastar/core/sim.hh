@@ -40,6 +40,10 @@ namespace seastar::sim {
 enum class mode : uint8_t {
     off,           ///< production; no decisions are taken
     chaos,         ///< decisions perturb a normal, real-time run
+    /// In addition to the decisions, the process runs on virtual time,
+    /// storage I/O and blocking syscalls complete synchronously, and
+    /// shards run one at a time, so a run is reproducible from its seed.
+    deterministic,
 };
 
 /// Independent decision streams.  Each stream has its own generator, so
@@ -52,6 +56,7 @@ enum class stream : uint8_t {
     timers,     ///< extra delay of an armed timer
     fault,      ///< whether a fault point fires
     user,       ///< application-level randomness
+    schedule,   ///< deterministic mode: which shard runs next
     count_,
 };
 
@@ -68,6 +73,15 @@ struct config {
     std::string tape_out;
     /// If not empty, decisions are replayed from <tape_in>.<shard>.
     std::string tape_in;
+    /// Deterministic mode: virtual time spent by each clock read on a
+    /// shard, so that time always moves forward.
+    std::chrono::nanoseconds clock_read_cost{100};
+    /// Deterministic mode: virtual wall-clock time when the run starts,
+    /// in nanoseconds since the Unix epoch.
+    int64_t start_time_ns = int64_t(1767225600) * 1000000000; // 2026-01-01
+    /// Deterministic mode: upper bound of the virtual latency of a storage
+    /// I/O.
+    std::chrono::microseconds max_io_latency{2000};
 };
 
 namespace internal {
@@ -80,6 +94,10 @@ const config& get_config() noexcept;
 
 inline bool active() noexcept {
     return internal::current_mode != mode::off;
+}
+
+inline bool deterministic() noexcept {
+    return internal::current_mode == mode::deterministic;
 }
 
 /// Returns a value in [0, n).  n must be positive.
@@ -111,5 +129,58 @@ summary local_summary() noexcept;
 
 /// Flushes the tape and logs the summary of this shard.
 void finish_shard() noexcept;
+
+/// Deterministic mode: virtual monotonic time in nanoseconds.
+int64_t virtual_now() noexcept;
+
+/// Deterministic mode: virtual storage I/O latency of the next request.
+std::chrono::nanoseconds io_latency() noexcept;
+
+namespace internal {
+
+/// Deterministic mode: moves virtual time forward to `t`.
+void advance_virtual_time(int64_t t) noexcept;
+
+/// Deterministic mode: lets one shard run at a time.
+///
+/// Each shard holds the turn while it runs one iteration of its event loop
+/// and then yields it; the next shard is picked by decision.  When a shard
+/// has nothing to do it parks with the time of its next timer; once every
+/// shard is parked, virtual time jumps to the earliest of those times.
+class pacer {
+public:
+    static constexpr int64_t no_deadline = INT64_MAX;
+    /// Called by each shard before it starts its event loop.
+    static void start(unsigned shard) noexcept;
+    /// Ends the turn of a shard that did some work and waits for the next
+    /// one.
+    static void yield(unsigned shard) noexcept;
+    /// Ends the turn of a shard that has nothing to do until `deadline`
+    /// (virtual time), and waits until it is woken by another shard or
+    /// the deadline passes.  Returns false without waiting if no shard can
+    /// run in virtual time: the caller must then wait for a real event and
+    /// call resume().
+    static bool park(unsigned shard, int64_t deadline) noexcept;
+    /// Takes the turn back after a real wait (see park()).
+    static void resume(unsigned shard) noexcept;
+    /// Wakes a parked shard, e.g. after sending it a message.
+    static void wake(unsigned shard) noexcept;
+    /// Called by each shard when its event loop ends.
+    static void stop(unsigned shard) noexcept;
+};
+
+/// Deterministic mode: runs the startup (and parts of the shutdown) of the
+/// shards one at a time, in shard order.  Startup is split into phases by
+/// barriers; each shard enters a phase in turn and leaves it when it arrives
+/// at the barrier.  The last startup phase ends in pacer::start().  No-ops
+/// in other modes.
+class startup_sequencer {
+public:
+    static void init(unsigned shards) noexcept;
+    static void enter(unsigned shard) noexcept;
+    static void leave(unsigned shard) noexcept;
+};
+
+}
 
 }

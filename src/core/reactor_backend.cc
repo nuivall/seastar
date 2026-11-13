@@ -58,6 +58,7 @@
 #include <seastar/core/internal/uname.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/sim.hh>
 #include <seastar/core/reactor_config.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/shard_id.hh>
@@ -1227,6 +1228,123 @@ reactor_backend_epoll::make_pollable_fd_state(file_desc fd, pollable_fd::specula
 
 void reactor_backend_epoll::reset_preemption_monitor() {
     _r._preemption_monitor.head.store(0, std::memory_order_relaxed);
+}
+
+reactor_backend_sim::reactor_backend_sim(reactor& r)
+        : reactor_backend_epoll(r)
+        , _hrtimer_deadline(sim::internal::pacer::no_deadline) {
+}
+
+std::string_view reactor_backend_sim::get_backend_name() const {
+    return "sim";
+}
+
+void reactor_backend_sim::start_tick() {
+}
+
+void reactor_backend_sim::stop_tick() {
+}
+
+void reactor_backend_sim::arm_highres_timer(const ::itimerspec& its) {
+    // The deadline is a steady_clock time point, which in deterministic
+    // mode is virtual time.
+    // The reactor never disarms the timer this way; a zero deadline comes
+    // from a timer armed for the epoch, i.e. due immediately.
+    _hrtimer_deadline = int64_t(its.it_value.tv_sec) * 1000000000 + its.it_value.tv_nsec;
+}
+
+bool reactor_backend_sim::complete_due_hrtimer() {
+    if (_hrtimer_deadline <= sim::virtual_now()) {
+        _hrtimer_deadline = sim::internal::pacer::no_deadline;
+        _r.service_highres_timer();
+        return true;
+    }
+    return false;
+}
+
+bool reactor_backend_sim::complete_due_io() {
+    bool did_work = false;
+    auto now = sim::virtual_now();
+    while (!_completions.empty() && _completions.front().due <= now) {
+        std::pop_heap(_completions.begin(), _completions.end(), std::greater<>());
+        auto c = _completions.back();
+        _completions.pop_back();
+        c.desc->complete_with(c.res);
+        did_work = true;
+    }
+    return did_work;
+}
+
+static ssize_t execute_storage_request(const internal::io_request& req) {
+    using op = internal::io_request::operation;
+    ssize_t r;
+    switch (req.opcode()) {
+    case op::read: {
+        const auto& o = req.as<op::read>();
+        r = ::pread(o.fd, o.addr, o.size, o.pos);
+        break;
+    }
+    case op::readv: {
+        const auto& o = req.as<op::readv>();
+        r = ::preadv(o.fd, o.iovec, o.iov_len, o.pos);
+        break;
+    }
+    case op::write: {
+        const auto& o = req.as<op::write>();
+        r = ::pwrite(o.fd, o.addr, o.size, o.pos);
+        break;
+    }
+    case op::writev: {
+        const auto& o = req.as<op::writev>();
+        r = ::pwritev(o.fd, o.iovec, o.iov_len, o.pos);
+        break;
+    }
+    case op::fdatasync:
+        r = ::fdatasync(req.as<op::fdatasync>().fd);
+        break;
+    default:
+        seastar_logger.error("Invalid storage operation for the sim backend: {}", req.opname());
+        std::abort();
+    }
+    return r == -1 ? -errno : r;
+}
+
+bool reactor_backend_sim::kernel_submit_work() {
+    bool did_work = false;
+    _r._io_sink.drain([this] (const internal::io_request& req, io_completion* desc) -> bool {
+        auto res = execute_storage_request(req);
+        auto due = sim::virtual_now() + sim::io_latency().count();
+        _completions.push_back({due, _seq++, desc, res});
+        std::push_heap(_completions.begin(), _completions.end(), std::greater<>());
+        return true;
+    });
+    if (_need_epoll_events) {
+        did_work |= wait_and_process(0, nullptr);
+    }
+    did_work |= complete_due_hrtimer();
+    return did_work;
+}
+
+bool reactor_backend_sim::reap_kernel_completions() {
+    return complete_due_io();
+}
+
+bool reactor_backend_sim::kernel_events_can_sleep() const {
+    return true;
+}
+
+void reactor_backend_sim::wait_and_process_events(const sigset_t* active_sigmask) {
+    auto deadline = _hrtimer_deadline;
+    if (!_completions.empty()) {
+        deadline = std::min(deadline, _completions.front().due);
+    }
+    if (!sim::internal::pacer::park(_r._id, deadline)) {
+        // Nothing will happen in virtual time; wait for the outside world.
+        wait_and_process(-1, active_sigmask);
+        sim::internal::pacer::resume(_r._id);
+    }
+    complete_due_hrtimer();
+    complete_due_io();
 }
 
 #ifdef SEASTAR_HAVE_URING
@@ -2625,6 +2743,9 @@ bool reactor_backend_selector::has_enough_aio_nr() {
 }
 
 std::unique_ptr<reactor_backend> reactor_backend_selector::create(reactor& r) {
+    if (sim::deterministic()) {
+        return std::make_unique<reactor_backend_sim>(r);
+    }
     if (_name == "io_uring") {
 #ifdef SEASTAR_HAVE_URING
         return std::make_unique<reactor_backend_uring>(r);

@@ -61,6 +61,10 @@ option (Seastar_DEBUG_ALLOCATIONS
   "For now just writes 0xab to newly allocated memory"
   OFF)
 
+option (Seastar_SIM_CLOCK
+  "Override clock_gettime(), gettimeofday() and time() for the whole executable, so that --sim-mode=deterministic can run it on virtual time"
+  OFF)
+
 option (Seastar_SSTRING
   "Use seastar's own string implementation"
   ON)
@@ -1024,6 +1028,10 @@ endif ()
 if (Seastar_TASK_BACKTRACE)
   target_compile_definitions (seastar
     PUBLIC SEASTAR_TASK_BACKTRACE)
+endif ()
+
+if (Seastar_SIM_CLOCK)
+  list (APPEND Seastar_PRIVATE_COMPILE_DEFINITIONS SEASTAR_SIM_CLOCK)
 endif ()
 
 if (Seastar_DEBUG_ALLOCATIONS)
