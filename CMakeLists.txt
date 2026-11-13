@@ -622,6 +622,7 @@ add_library (seastar
   include/seastar/core/shared_ptr.hh
   include/seastar/core/shared_ptr_debug_helper.hh
   include/seastar/core/shared_ptr_incomplete.hh
+  include/seastar/core/sim.hh
   include/seastar/core/simple-stream.hh
   include/seastar/core/signal.hh
   include/seastar/core/slab.hh
@@ -756,6 +757,7 @@ add_library (seastar
   src/core/resource.cc
   src/core/sharded.cc
   src/core/signal.cc
+  src/core/sim.cc
   src/core/systemwide_memory_barrier.cc
   src/core/smp.cc
   src/core/sstring.cc

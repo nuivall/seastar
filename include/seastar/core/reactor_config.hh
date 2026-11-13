@@ -211,6 +211,26 @@ struct reactor_options : public program_options::option_group {
     program_options::value<unsigned> heapprof;
     /// Ignore SIGINT (for gdb).
     program_options::value<> no_handle_interrupt;
+    /// Exploratory testing: decision source mode (`off` or `chaos`).
+    ///
+    /// In `chaos` mode task order, preemption points, cross-shard and I/O
+    /// delivery and timer expiry are perturbed by seeded decisions.
+    ///
+    /// Default: off.
+    program_options::value<std::string> sim_mode;
+    /// Seed of the decision source.  Default: random.
+    program_options::value<unsigned> sim_seed;
+    /// Scales all perturbation probabilities, in [0, 1].  Default: 0.5.
+    program_options::value<double> sim_intensity;
+    /// Probability that a fault point fires, in [0, 1].  Default: 0.
+    program_options::value<double> sim_fault_probability;
+    /// Upper bound of the delay added to an armed timer, in microseconds.
+    /// Default: 20000.
+    program_options::value<unsigned> sim_max_timer_jitter_us;
+    /// Record decisions to `<path>.<shard>`.
+    program_options::value<std::string> sim_tape_out;
+    /// Replay decisions from `<path>.<shard>`.
+    program_options::value<std::string> sim_tape_in;
 
     /// \cond internal
     std::string _argv0;

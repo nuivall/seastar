@@ -78,14 +78,13 @@
 #undef min
 #include <seastar/core/internal/fmt.hh>
 
-#ifdef SEASTAR_SHUFFLE_TASK_QUEUE
 #include <random>
-#endif
 
 #include <sys/mman.h>
 #include <sys/utsname.h>
 #include <linux/falloc.h>
 #include <seastar/core/internal/reactor_trace.hh>
+#include <seastar/core/sim.hh>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
@@ -671,6 +670,11 @@ template <typename Clock>
 inline
 void timer<Clock>::arm(time_point until, std::optional<duration> period) noexcept {
     arm_state(until, period);
+    if constexpr (!std::is_same_v<Clock, manual_clock>) {
+        if (sim::active()) [[unlikely]] {
+            _expiry += std::chrono::duration_cast<duration>(sim::timer_jitter());
+        }
+    }
     engine().add_timer(this);
 }
 
@@ -678,6 +682,11 @@ template <typename Clock>
 inline
 void timer<Clock>::readd_periodic() noexcept {
     arm_state(Clock::now() + _period.value(), {_period.value()});
+    if constexpr (!std::is_same_v<Clock, manual_clock>) {
+        if (sim::active()) [[unlikely]] {
+            _expiry += std::chrono::duration_cast<duration>(sim::timer_jitter());
+        }
+    }
     engine().queue_timer(this);
 }
 
@@ -2786,6 +2795,9 @@ bool reactor::task_queue::run_tasks() {
         SEASTAR_REACTOR_TRACE(task_end, _id, _tasks_processed);
         ++_tasks_processed;
         ++r._global_tasks_processed;
+        if (sim::active() && sim::should_preempt()) [[unlikely]] {
+            r.request_preemption();
+        }
         // check at end of loop, to allow at least one task to run
         if (internal::scheduler_need_preempt()) {
             if (_q.size() <= r._cfg.max_task_backlog) {
@@ -2811,15 +2823,27 @@ bool reactor::task_queue::run_tasks() {
 
 namespace {
 
+void sim_shuffle(task*& t, circular_buffer<task*>& q) {
+    auto& to_swap = q[sim::decide(sim::stream::tasks, q.size())];
+    std::swap(to_swap, t);
+}
+
 #ifdef SEASTAR_SHUFFLE_TASK_QUEUE
 void shuffle(task*& t, circular_buffer<task*>& q) {
+    if (sim::active()) {
+        sim_shuffle(t, q);
+        return;
+    }
     static thread_local std::mt19937 gen{std::random_device{}()};
     std::uniform_int_distribution<size_t> tasks_dist{0, q.size() - 1};
     auto& to_swap = q[tasks_dist(gen)];
     std::swap(to_swap, t);
 }
 #else
-void shuffle(task*&, circular_buffer<task*>&) {
+void shuffle(task*& t, circular_buffer<task*>& q) {
+    if (sim::active()) [[unlikely]] {
+        sim_shuffle(t, q);
+    }
 }
 #endif
 
@@ -2934,10 +2958,13 @@ class reactor::reap_kernel_completions_pollfn final : public reactor::pollfn {
 public:
     reap_kernel_completions_pollfn(reactor& r) : _r(r) {}
     virtual bool poll() final override {
+        if (sim::active() && sim::should_skip_io_poll()) [[unlikely]] {
+            return false;
+        }
         return _r.reap_kernel_completions();
     }
     virtual bool pure_poll() override final {
-        return poll(); // actually performs work, but triggers no user continuations, so okay
+        return _r.reap_kernel_completions(); // actually performs work, but triggers no user continuations, so okay
     }
     virtual bool try_enter_interrupt_mode() override {
         return _r._backend->kernel_events_can_sleep();
@@ -3035,6 +3062,14 @@ class reactor::smp_pollfn final : public reactor::pollfn {
 public:
     smp_pollfn(reactor& r) : _r(r) {}
     virtual bool poll() final override {
+        if (sim::active() && sim::should_skip_smp_poll()) [[unlikely]] {
+            // Delay delivery; pure_poll() still reports pending work, so
+            // the reactor does not go to sleep.
+            return false;
+        }
+        return do_poll();
+    }
+    bool do_poll() {
         // Avoid short-circuiting with `||` since there are side effects
         // we want to take place (instantiating tasks from the alien queue).
         // Cast to int to silence gcc -Wbitwise-instead-of-logical.
@@ -3054,7 +3089,7 @@ public:
             _r._sleeping.store(false, std::memory_order_relaxed);
             return false;
         }
-        if (poll()) {
+        if (do_poll()) {
             // raced
             _r._sleeping.store(false, std::memory_order_relaxed);
             return false;
@@ -3514,6 +3549,7 @@ int reactor::do_run() {
         // keep running while it's active
     }
     _finished_running_tasks = true;
+    sim::finish_shard();
     _smp->arrive_at_event_loop_end();
     if (_id == 0) {
         _smp->join_all();
@@ -4104,6 +4140,13 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , heapprof(*this, "heapprof", program_options::unused{})
 #endif
     , no_handle_interrupt(*this, "no-handle-interrupt", "ignore SIGINT (for gdb)")
+    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, chaos)")
+    , sim_seed(*this, "sim-seed", {}, "seed of the decision source (default: random)")
+    , sim_intensity(*this, "sim-intensity", 0.5, "scales all perturbation probabilities, in [0, 1]")
+    , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
+    , sim_max_timer_jitter_us(*this, "sim-max-timer-jitter-us", 20000, "upper bound of the delay added to an armed timer")
+    , sim_tape_out(*this, "sim-tape-out", {}, "record decisions to <path>.<shard>")
+    , sim_tape_in(*this, "sim-tape-in", {}, "replay decisions from <path>.<shard>")
 {
 }
 
@@ -4423,6 +4466,29 @@ unsigned smp::adjust_max_networking_aio_io_control_blocks(unsigned network_iocbs
     return network_iocbs;
 }
 
+static void configure_sim(const reactor_options& opts) {
+    sim::config cfg;
+    auto mode = opts.sim_mode.get_value();
+    if (mode == "off") {
+        cfg.mode = sim::mode::off;
+    } else if (mode == "chaos") {
+        cfg.mode = sim::mode::chaos;
+    } else {
+        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, chaos", mode));
+    }
+    cfg.seed = opts.sim_seed ? opts.sim_seed.get_value() : std::random_device{}();
+    cfg.intensity = opts.sim_intensity.get_value();
+    cfg.fault_probability = opts.sim_fault_probability.get_value();
+    cfg.max_timer_jitter = std::chrono::microseconds(opts.sim_max_timer_jitter_us.get_value());
+    if (opts.sim_tape_out) {
+        cfg.tape_out = opts.sim_tape_out.get_value();
+    }
+    if (opts.sim_tape_in) {
+        cfg.tape_in = opts.sim_tape_in.get_value();
+    }
+    sim::configure(std::move(cfg));
+}
+
 void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_opts)
 {
     // Install the crypto provider before anything else, so it is
@@ -4677,6 +4743,8 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
                 granularity, wakeup_file.string());
         }
     }
+
+    configure_sim(reactor_opts);
 
     std::mutex mtx;
 
