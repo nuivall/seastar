@@ -804,6 +804,7 @@ add_library (seastar
   src/net/posix-stack.cc
   src/net/proxy.cc
   src/net/socket_address.cc
+  src/net/sim-stack.cc
   src/net/stack.cc
   src/net/tcp.cc
   src/net/tls-impl.cc

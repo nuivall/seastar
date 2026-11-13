@@ -1334,7 +1334,7 @@ bool reactor_backend_sim::kernel_events_can_sleep() const {
 }
 
 void reactor_backend_sim::wait_and_process_events(const sigset_t* active_sigmask) {
-    auto deadline = _hrtimer_deadline;
+    auto deadline = std::min(_hrtimer_deadline, sim::internal::net_deadline());
     if (!_completions.empty()) {
         deadline = std::min(deadline, _completions.front().due);
     }

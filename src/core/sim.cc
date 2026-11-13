@@ -38,7 +38,13 @@
 
 #include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>
 #include <link.h>
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -91,7 +97,7 @@ struct generator {
 
 constexpr size_t stream_count = size_t(stream::count_);
 
-const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule"};
+const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net"};
 static_assert(std::size(stream_names) == stream_count);
 
 class shard_source {
@@ -106,7 +112,8 @@ public:
     explicit shard_source(unsigned shard) {
         uint64_t base = global_config.seed;
         for (size_t i = 0; i < stream_count; ++i) {
-            uint64_t x = base ^ (uint64_t(shard) << 32) ^ (uint64_t(i) << 56);
+            uint64_t x = base ^ (uint64_t(shard) << 32) ^ (uint64_t(i) << 56)
+                    ^ (uint64_t(global_config.node) * 0x9e3779b97f4a7c15ULL);
             _gens.emplace_back(splitmix64(x));
         }
         for (auto& o : global_config.overrides) {
@@ -227,6 +234,11 @@ void write_repro_header() {
     std::fprintf(f, "# seastar sim repro: run with --sim-repro <this file>\n");
     std::fprintf(f, "build-id %s\n", build_ids().c_str());
     std::fprintf(f, "seed %lu\n", global_config.seed);
+    std::fprintf(f, "node %u\n", global_config.node);
+    std::fprintf(f, "nodes %u\n", global_config.nodes);
+    if (!global_config.address.empty()) {
+        std::fprintf(f, "address %s\n", global_config.address.c_str());
+    }
     std::fprintf(f, "chaos %a\n", global_config.chaos);
     std::fprintf(f, "fault-probability %a\n", global_config.fault_probability);
     std::fprintf(f, "max-timer-jitter-us %ld\n", long(global_config.max_timer_jitter.count()));
@@ -238,6 +250,10 @@ void write_repro_header() {
     std::fclose(f);
 }
 
+}
+
+namespace {
+void map_cluster_state();
 }
 
 config load_repro(const std::string& path) {
@@ -272,6 +288,12 @@ config load_repro(const std::string& path) {
         } else if (key == "seed") {
             ls >> cfg.seed;
             have_seed = true;
+        } else if (key == "node") {
+            ls >> cfg.node;
+        } else if (key == "nodes") {
+            ls >> cfg.nodes;
+        } else if (key == "address") {
+            ls >> cfg.address;
         } else if (key == "chaos" || key == "fault-probability") {
             std::string v;
             ls >> v;
@@ -324,6 +346,9 @@ config load_repro(const std::string& path) {
 void configure(config cfg) {
     global_config = std::move(cfg);
     internal::current_mode = global_config.mode;
+    if (active()) {
+        map_cluster_state();
+    }
     if (active() && !global_config.repro_out.empty()) {
         write_repro_header();
     }
@@ -454,7 +479,116 @@ namespace {
 // Starts well after any plausible real CLOCK_MONOTONIC value, so switching
 // to virtual time never moves the monotonic clocks backwards.
 constexpr int64_t virtual_epoch = int64_t(1) << 56;
-std::atomic<int64_t> virtual_ns{virtual_epoch};
+
+}
+
+namespace internal {
+
+// State shared by every shard taking part in the simulation: of this
+// process, or of all the processes of a cluster (see config::cluster).  It
+// lives in a file mapped by all of them, which the conductor creates
+// zero-filled, so all-zero must be a valid initial state.
+constexpr unsigned max_slots = 1024;
+
+struct slot_state {
+    uint8_t running;
+    uint8_t woken;
+    // Deadline of a parked slot, -1 when not parked.
+    int64_t parked;
+};
+
+struct cluster_state {
+    std::atomic<uint32_t> lock{0};
+    // Futex word, bumped whenever the turn changes.
+    std::atomic<uint32_t> turn_seq{0};
+    // Slot + 1 holding the turn; 0 before all slots started, -1 when every
+    // slot waits for something outside the simulation.
+    std::atomic<int32_t> turn{0};
+    uint32_t started = 0;
+    uint32_t expected = 0;
+    // Nodes start one after another (futex word).
+    std::atomic<uint32_t> startup_next_node{0};
+    // 0 until the first process maps the state.
+    std::atomic<int64_t> virtual_ns{0};
+    slot_state slots[max_slots] = {};
+};
+
+}
+
+namespace {
+
+using internal::cluster_state;
+using internal::max_slots;
+
+// Process-local until configure() maps the cluster state, if any.
+cluster_state local_state;
+cluster_state* shared_state = &local_state;
+
+cluster_state& state() noexcept {
+    return *shared_state;
+}
+
+size_t cluster_size = 0;
+
+// The simulated network follows the cluster state in the shared file; a
+// single process gets a private, lazily mapped area.
+constexpr size_t local_net_size = size_t(256) << 20;
+
+size_t net_offset() noexcept {
+    return (sizeof(cluster_state) + 4095) & ~size_t(4095);
+}
+
+struct sequencer_state {
+    std::mutex mtx;
+    std::condition_variable cv;
+    unsigned shards = 1;
+    unsigned next = 0;
+};
+
+sequencer_state& sequencer() noexcept {
+    static sequencer_state sq;
+    return sq;
+}
+
+// Shards of this process that reached pacer::start().
+unsigned& local_started() noexcept {
+    static unsigned n = 0;
+    return n;
+}
+
+void map_cluster_state() {
+    if (!global_config.cluster.empty()) {
+        int fd = ::open(global_config.cluster.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::system_error(errno, std::system_category(), fmt::format("cannot open {}", global_config.cluster));
+        }
+        struct stat sb;
+        if (::fstat(fd, &sb) != 0 || size_t(sb.st_size) < sizeof(cluster_state)) {
+            ::close(fd);
+            throw std::invalid_argument(fmt::format("{} is smaller than {} bytes", global_config.cluster, sizeof(cluster_state)));
+        }
+        void* p = ::mmap(nullptr, sb.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) {
+            throw std::system_error(errno, std::system_category(), "mmap cluster state");
+        }
+        shared_state = static_cast<cluster_state*>(p);
+        cluster_size = sb.st_size;
+    }
+    int64_t zero = 0;
+    state().virtual_ns.compare_exchange_strong(zero, virtual_epoch);
+    // Nodes start one after another, so that their startups (which read
+    // the shared clock) do not interleave in real time.
+    auto& next = state().startup_next_node;
+    while (true) {
+        auto n = next.load(std::memory_order_acquire);
+        if (n == global_config.node) {
+            break;
+        }
+        ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&next), FUTEX_WAIT, n, nullptr, nullptr, 0);
+    }
+}
+
 
 // Only reactor threads advance virtual time; other threads (syscall
 // threads, alien threads) read it without advancing it, so they cannot
@@ -465,21 +599,22 @@ bool advances_time() noexcept {
 
 int64_t read_virtual_time() noexcept {
     if (advances_time()) {
-        return virtual_ns.fetch_add(global_config.clock_read_cost.count(), std::memory_order_relaxed)
+        return state().virtual_ns.fetch_add(global_config.clock_read_cost.count(), std::memory_order_relaxed)
                 + global_config.clock_read_cost.count();
     }
-    return virtual_ns.load(std::memory_order_relaxed);
+    return state().virtual_ns.load(std::memory_order_relaxed);
 }
 
 }
 
 int64_t virtual_now() noexcept {
-    return virtual_ns.load(std::memory_order_relaxed);
+    return state().virtual_ns.load(std::memory_order_relaxed);
 }
 
 void internal::advance_virtual_time(int64_t t) noexcept {
-    int64_t cur = virtual_ns.load(std::memory_order_relaxed);
-    while (cur < t && !virtual_ns.compare_exchange_weak(cur, t, std::memory_order_relaxed)) {
+    auto& vns = state().virtual_ns;
+    int64_t cur = vns.load(std::memory_order_relaxed);
+    while (cur < t && !vns.compare_exchange_weak(cur, t, std::memory_order_relaxed)) {
     }
 }
 
@@ -577,40 +712,82 @@ namespace seastar::sim::internal {
 
 namespace {
 
-struct pacer_state {
-    std::mutex mtx;
-    std::condition_variable cv;
-    // Shards that started and did not stop yet.
-    std::vector<bool> running;
-    // Parked shards and their deadlines.
-    std::vector<int64_t> parked;
-    // Shards woken while parked; they leave park() on their next turn.
-    std::vector<bool> woken;
-    unsigned turn = unsigned(-1);
-    unsigned started = 0;
-    unsigned expected = 0;
-};
-
-pacer_state& state() noexcept {
-    static pacer_state st;
-    return st;
+int futex(std::atomic<uint32_t>* addr, int op, uint32_t val) noexcept {
+    // Not FUTEX_PRIVATE_FLAG: in a cluster the word is in memory shared
+    // between processes.
+    return ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), op, val, nullptr, nullptr, 0);
 }
 
-// Picks the next shard to run.  Runnable shards are those running and not
+void lock(cluster_state& st) noexcept {
+    while (st.lock.exchange(1, std::memory_order_acquire)) {
+        while (st.lock.load(std::memory_order_relaxed)) {
+            ::sched_yield();
+        }
+    }
+}
+
+void unlock(cluster_state& st) noexcept {
+    st.lock.store(0, std::memory_order_release);
+}
+
+struct locked {
+    cluster_state& st;
+    explicit locked(cluster_state& s) noexcept : st(s) { lock(st); }
+    ~locked() { unlock(st); }
+};
+
+unsigned my_slot(unsigned shard) noexcept {
+    return global_config.node * this_smp_shard_count() + shard;
+}
+
+}
+
+unsigned my_slot() noexcept {
+    return my_slot(this_shard_id());
+}
+
+std::pair<void*, size_t> net_area() noexcept {
+    if (cluster_size) {
+        return {reinterpret_cast<char*>(shared_state) + net_offset(), cluster_size - net_offset()};
+    }
+    static void* local = [] {
+        void* p = ::mmap(nullptr, local_net_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            std::abort();
+        }
+        return p;
+    }();
+    return {local, local_net_size};
+}
+
+int64_t& net_deadline() noexcept {
+    static thread_local int64_t deadline = pacer::no_deadline;
+    return deadline;
+}
+
+namespace {
+
+void notify(cluster_state& st) noexcept {
+    st.turn_seq.fetch_add(1, std::memory_order_release);
+    futex(&st.turn_seq, FUTEX_WAKE, INT32_MAX);
+}
+
+// Picks the next slot to run.  Runnable slots are those running and not
 // parked (or parked but woken).  If none is runnable, time jumps to the
-// earliest deadline and the shards parked until then become runnable.
-// Must be called with st.mtx held.
-void pick_next(pacer_state& st) noexcept {
-    auto n = unsigned(st.running.size());
+// earliest deadline and the slots parked until then become runnable.
+// Must be called with the state locked, by the holder of the turn (or the
+// last slot to start), so that the decision is taken deterministically.
+void pick_next(cluster_state& st) noexcept {
+    auto n = st.expected;
     auto runnable = [&] (unsigned s) {
-        return st.running[s] && (st.parked[s] < 0 || st.woken[s]);
+        return st.slots[s].running && (st.slots[s].parked < 0 || st.slots[s].woken);
     };
     // Virtual time also moves while shards run (each clock read costs a
-    // little), so parked shards whose deadline passed become runnable.
-    auto now = virtual_ns.load(std::memory_order_relaxed);
+    // little), so parked slots whose deadline passed become runnable.
+    auto now = st.virtual_ns.load(std::memory_order_relaxed);
     for (unsigned s = 0; s < n; ++s) {
-        if (st.running[s] && st.parked[s] >= 0 && st.parked[s] <= now) {
-            st.woken[s] = true;
+        if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
+            st.slots[s].woken = true;
         }
     }
     unsigned count = 0;
@@ -620,66 +797,49 @@ void pick_next(pacer_state& st) noexcept {
     if (count == 0) {
         int64_t earliest = pacer::no_deadline;
         for (unsigned s = 0; s < n; ++s) {
-            if (st.running[s] && st.parked[s] >= 0) {
-                earliest = std::min(earliest, st.parked[s]);
+            if (st.slots[s].running && st.slots[s].parked >= 0) {
+                earliest = std::min(earliest, st.slots[s].parked);
             }
         }
         if (earliest == pacer::no_deadline) {
-            // Every shard waits for something outside the simulation (the
-            // network, a signal); let them all wait for real.
-            st.turn = unsigned(-1);
-            st.cv.notify_all();
+            // Every slot waits for something outside the simulation (a
+            // real socket, a signal); let them all wait for real.
+            st.turn.store(-1, std::memory_order_relaxed);
+            notify(st);
             return;
         }
         advance_virtual_time(earliest);
-        now = virtual_ns.load(std::memory_order_relaxed);
+        now = st.virtual_ns.load(std::memory_order_relaxed);
         for (unsigned s = 0; s < n; ++s) {
-            if (st.running[s] && st.parked[s] >= 0 && st.parked[s] <= now) {
-                st.woken[s] = true;
+            if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
+                st.slots[s].woken = true;
                 ++count;
             }
         }
     }
-    // Decided by the shard holding the turn, so the pick is on its tape.
+    // Decided by the shard holding the turn, so the pick is in its hash.
     auto k = unsigned(decide(stream::schedule, count));
     for (unsigned s = 0; s < n; ++s) {
         if (runnable(s) && k-- == 0) {
-            st.turn = s;
+            st.turn.store(int32_t(s) + 1, std::memory_order_relaxed);
             break;
         }
     }
-    if (sim_logger.is_enabled(log_level::trace)) {
-        std::string parked;
-        for (unsigned s = 0; s < n; ++s) {
-            parked += fmt::format(" {}:{}{}", s, st.parked[s], st.woken[s] ? "w" : "");
+    sim_logger.trace("pacer: now={} turn={}", now, st.turn.load(std::memory_order_relaxed));
+    notify(st);
+}
+
+// Called and returns with the state locked.
+void wait_turn(cluster_state& st, unsigned slot) noexcept {
+    while (true) {
+        auto seq = st.turn_seq.load(std::memory_order_acquire);
+        if (st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1) {
+            return;
         }
-        sim_logger.trace("pacer: now={} turn={} parked:{}", now, st.turn, parked);
+        unlock(st);
+        futex(&st.turn_seq, FUTEX_WAIT, seq);
+        lock(st);
     }
-    st.cv.notify_all();
-}
-
-void wait_turn(pacer_state& st, std::unique_lock<std::mutex>& lk, unsigned shard) noexcept {
-    st.cv.wait(lk, [&] {
-        // turn == -1: nobody is runnable; everyone waits for real events and
-        // a wake() picks the next turn.
-        return st.turn == shard;
-    });
-}
-
-}
-
-namespace {
-
-struct sequencer_state {
-    std::mutex mtx;
-    std::condition_variable cv;
-    unsigned shards = 1;
-    unsigned next = 0;
-};
-
-sequencer_state& sequencer() noexcept {
-    static sequencer_state st;
-    return st;
 }
 
 }
@@ -688,105 +848,129 @@ void startup_sequencer::init(unsigned shards) noexcept {
     if (!deterministic()) {
         return;
     }
-    auto& st = sequencer();
-    std::unique_lock lk(st.mtx);
-    st.shards = shards;
-    st.next = 0;
+    auto& sq = sequencer();
+    std::unique_lock lk(sq.mtx);
+    sq.shards = shards;
+    sq.next = 0;
 }
 
 void startup_sequencer::enter(unsigned shard) noexcept {
     if (!deterministic()) {
         return;
     }
-    auto& st = sequencer();
-    std::unique_lock lk(st.mtx);
-    st.cv.wait(lk, [&] { return st.next == shard; });
+    auto& sq = sequencer();
+    std::unique_lock lk(sq.mtx);
+    sq.cv.wait(lk, [&] { return sq.next == shard; });
 }
 
 void startup_sequencer::leave(unsigned shard) noexcept {
     if (!deterministic()) {
         return;
     }
-    auto& st = sequencer();
-    std::unique_lock lk(st.mtx);
-    st.next = (shard + 1) % st.shards;
-    st.cv.notify_all();
+    auto& sq = sequencer();
+    std::unique_lock lk(sq.mtx);
+    sq.next = (shard + 1) % sq.shards;
+    sq.cv.notify_all();
 }
 
 void pacer::start(unsigned shard) noexcept {
     startup_sequencer::leave(shard);
     auto& st = state();
-    std::unique_lock lk(st.mtx);
-    if (st.running.empty()) {
-        st.expected = this_smp_shard_count();
-        st.running.assign(st.expected, false);
-        st.parked.assign(st.expected, -1);
-        st.woken.assign(st.expected, false);
+    auto slot = my_slot(shard);
+    locked g(st);
+    if (st.expected == 0) {
+        st.expected = global_config.nodes * this_smp_shard_count();
     }
-    st.running[shard] = true;
+    if (slot >= max_slots || st.expected > max_slots) {
+        sim_logger.error("too many shards in the simulation: at most {}", max_slots);
+        std::abort();
+    }
+    st.slots[slot].running = 1;
+    st.slots[slot].parked = -1;
+    // This node's startup is over once all its shards got here; let the
+    // next node start (see wait_for_startup_turn()).
+    if (++local_started() == this_smp_shard_count()) {
+        st.startup_next_node.fetch_add(1, std::memory_order_release);
+        futex(&st.startup_next_node, FUTEX_WAKE, INT32_MAX);
+    }
     if (++st.started == st.expected) {
         pick_next(st);
     }
-    wait_turn(st, lk, shard);
+    wait_turn(st, slot);
 }
 
 void pacer::yield(unsigned shard) noexcept {
     auto& st = state();
-    std::unique_lock lk(st.mtx);
+    locked g(st);
     pick_next(st);
-    wait_turn(st, lk, shard);
+    wait_turn(st, my_slot(shard));
 }
 
 bool pacer::park(unsigned shard, int64_t deadline) noexcept {
     auto& st = state();
-    std::unique_lock lk(st.mtx);
-    st.parked[shard] = deadline;
-    st.woken[shard] = false;
+    auto slot = my_slot(shard);
+    locked g(st);
+    st.slots[slot].parked = deadline;
+    st.slots[slot].woken = 0;
     pick_next(st);
-    if (st.turn == unsigned(-1)) {
-        // Nothing can happen in virtual time: every shard waits for an
-        // event from outside the simulation.  The caller waits for it for
-        // real and then calls resume().
+    if (st.turn.load(std::memory_order_relaxed) == -1) {
+        // Nothing can happen in virtual time: every slot waits for an event
+        // from outside the simulation.  The caller waits for it for real
+        // and then calls resume().
         return false;
     }
-    wait_turn(st, lk, shard);
-    st.parked[shard] = -1;
-    st.woken[shard] = false;
+    wait_turn(st, slot);
+    st.slots[slot].parked = -1;
+    st.slots[slot].woken = 0;
     return true;
 }
 
 void pacer::resume(unsigned shard) noexcept {
     auto& st = state();
-    std::unique_lock lk(st.mtx);
-    st.parked[shard] = -1;
-    st.woken[shard] = false;
-    if (st.turn == unsigned(-1)) {
-        // The first shard woken from outside takes the turn; which one that
+    auto slot = my_slot(shard);
+    locked g(st);
+    st.slots[slot].parked = -1;
+    st.slots[slot].woken = 0;
+    if (st.turn.load(std::memory_order_relaxed) == -1) {
+        // The first slot woken from outside takes the turn; which one that
         // is depends on real timing, so the run stops being reproducible.
-        st.turn = shard;
+        st.turn.store(int32_t(slot) + 1, std::memory_order_relaxed);
+        notify(st);
         return;
     }
-    wait_turn(st, lk, shard);
+    wait_turn(st, slot);
 }
 
 void pacer::wake(unsigned shard) noexcept {
+    wake_slot(my_slot(shard), pacer::no_deadline);
+}
+
+void pacer::wake_slot(unsigned slot, int64_t at) noexcept {
     auto& st = state();
-    std::unique_lock lk(st.mtx);
-    if (shard < st.parked.size() && st.parked[shard] >= 0) {
-        st.woken[shard] = true;
+    locked g(st);
+    if (slot >= max_slots) {
+        return;
     }
-    sim_logger.trace("pacer: wake {} (parked {})", shard, shard < st.parked.size() ? st.parked[shard] : -2);
-    if (st.turn == unsigned(-1) && st.started == st.expected) {
+    auto& s = st.slots[slot];
+    if (s.parked >= 0) {
+        if (at == pacer::no_deadline || at <= st.virtual_ns.load(std::memory_order_relaxed)) {
+            s.woken = 1;
+        } else {
+            s.parked = std::min(s.parked, at);
+        }
+    }
+    if (st.turn.load(std::memory_order_relaxed) == -1 && st.started == st.expected) {
         pick_next(st);
     }
 }
 
 void pacer::stop(unsigned shard) noexcept {
     auto& st = state();
-    std::unique_lock lk(st.mtx);
-    st.running[shard] = false;
-    st.parked[shard] = -1;
-    if (st.turn == shard) {
+    auto slot = my_slot(shard);
+    locked g(st);
+    st.slots[slot].running = 0;
+    st.slots[slot].parked = -1;
+    if (st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1) {
         pick_next(st);
     }
 }

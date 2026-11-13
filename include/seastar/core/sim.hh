@@ -63,6 +63,7 @@ enum class stream : uint8_t {
     fault,      ///< whether a fault point fires
     user,       ///< application-level randomness
     schedule,   ///< deterministic mode: which shard runs next
+    net,        ///< sim network: delivery latency
     count_,
 };
 
@@ -109,6 +110,18 @@ struct config {
     /// Deterministic mode: upper bound of the virtual latency of a storage
     /// I/O.
     std::chrono::microseconds max_io_latency{2000};
+    /// Deterministic mode across processes: path of the file holding the
+    /// state shared by the nodes of a simulated cluster (virtual clock,
+    /// pacer, network), created zero-filled by the conductor.  Empty for a
+    /// single process.
+    std::string cluster;
+    /// This process's node number in the cluster, and the number of nodes.
+    unsigned node = 0;
+    unsigned nodes = 1;
+    /// This node's address in the simulated network, which wildcard
+    /// listeners on it match and connections from it come from.  Default:
+    /// 127.0.0.<node + 1>.
+    std::string address;
 };
 
 namespace internal {
@@ -124,6 +137,9 @@ void configure(config cfg);
 ///
 ///     build-id <hex>             of each loaded object, in load order
 ///     seed <n>
+///     node <n>
+///     nodes <n>
+///     address <ip>               only if given
 ///     chaos <x>
 ///     fault-probability <x>
 ///     max-timer-jitter-us <n>
@@ -184,6 +200,21 @@ namespace internal {
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
 
+/// Deterministic mode: this shard's slot in the simulation (node * shards
+/// + shard).
+unsigned my_slot() noexcept;
+
+/// Deterministic mode: memory for the simulated network, shared by all
+/// the nodes of a cluster (or private to the process).  Zero-filled at
+/// first; whoever uses it initializes it while holding the turn.
+std::pair<void*, size_t> net_area() noexcept;
+
+/// Deterministic mode: the virtual time at which something the shard
+/// waits for in the simulated network becomes ready (e.g. data in flight
+/// to it), or pacer::no_deadline; the sim backend parks the shard until
+/// at most then.
+int64_t& net_deadline() noexcept;
+
 /// Starts the countdown of preemption checks after which need_preempt()
 /// reports preemption on this shard (see seastar::internal::
 /// sim_preempt_countdown()); called whenever the reactor resets the
@@ -212,8 +243,12 @@ public:
     static bool park(unsigned shard, int64_t deadline) noexcept;
     /// Takes the turn back after a real wait (see park()).
     static void resume(unsigned shard) noexcept;
-    /// Wakes a parked shard, e.g. after sending it a message.
+    /// Wakes a parked shard of this process, e.g. after sending it a
+    /// message.
     static void wake(unsigned shard) noexcept;
+    /// Wakes a parked slot (node * shards + shard) of the cluster, or, if
+    /// `at` is in the virtual future, makes sure it wakes by then.
+    static void wake_slot(unsigned slot, int64_t at) noexcept;
     /// Called by each shard when its event loop ends.
     static void stop(unsigned shard) noexcept;
 };

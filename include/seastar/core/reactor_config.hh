@@ -241,6 +241,16 @@ struct reactor_options : public program_options::option_group {
     program_options::value<std::string> sim_repro_out;
     /// Log every decision to `<path>.<shard>` (for debugging and fuzzers).
     program_options::value<std::string> sim_decision_log;
+    /// Deterministic mode across processes: file with the state shared by
+    /// the nodes of a simulated cluster, created by the conductor.
+    program_options::value<std::string> sim_cluster;
+    /// This process's node number in the simulated cluster.  Default: 0.
+    program_options::value<unsigned> sim_node;
+    /// Number of nodes in the simulated cluster.  Default: 1.
+    program_options::value<unsigned> sim_nodes;
+    /// This node's address in the simulated network.  Default:
+    /// 127.0.0.<node + 1>.
+    program_options::value<std::string> sim_address;
 
     /// \cond internal
     std::string _argv0;

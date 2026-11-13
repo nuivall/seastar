@@ -4084,6 +4084,10 @@ static program_options::selection_value<crypto_provider_factory> create_crypto_p
             fmt::format("select crypto provider backend (valid values: {})", fmt::join(candidate_names, ",")));
 }
 
+namespace net {
+network_stack_entry register_sim_stack();
+}
+
 static program_options::selection_value<network_stack_factory> create_network_stacks_option(reactor_options& zis) {
     using value_type = program_options::selection_value<network_stack_factory>;
     value_type::candidates candidates;
@@ -4092,7 +4096,7 @@ static program_options::selection_value<network_stack_factory> create_network_st
     auto deleter = [] (network_stack_factory* p) { delete p; };
 
     std::string default_stack;
-    for (auto reg_func : {register_native_stack, register_posix_stack}) {
+    for (auto reg_func : {register_native_stack, register_posix_stack, net::register_sim_stack}) {
         auto s = reg_func();
         if (s.is_default) {
             default_stack = s.name;
@@ -4191,6 +4195,10 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , sim_repro(*this, "sim-repro", {}, "reproduce the run described by a repro file (implies --sim-mode deterministic)")
     , sim_repro_out(*this, "sim-repro-out", {}, "write a repro file of this run on exit")
     , sim_decision_log(*this, "sim-decision-log", {}, "log every decision to <path>.<shard>")
+    , sim_cluster(*this, "sim-cluster", {}, "file with the state shared by the nodes of a simulated cluster")
+    , sim_node(*this, "sim-node", 0, "this process's node number in the simulated cluster")
+    , sim_nodes(*this, "sim-nodes", 1, "number of nodes in the simulated cluster")
+    , sim_address(*this, "sim-address", {}, "this node's address in the simulated network (default: 127.0.0.<node + 1>)")
 {
 }
 
@@ -4521,6 +4529,9 @@ static void configure_sim(const reactor_options& opts) {
                     " remove --sim-seed, --sim-chaos, --sim-fault-probability and --sim-max-timer-jitter-us");
         }
         auto cfg = sim::load_repro(opts.sim_repro.get_value());
+        if (opts.sim_cluster) {
+            cfg.cluster = opts.sim_cluster.get_value();
+        }
         if (opts.sim_repro_out) {
             cfg.repro_out = opts.sim_repro_out.get_value();
         }
@@ -4552,6 +4563,17 @@ static void configure_sim(const reactor_options& opts) {
     }
     if (opts.sim_decision_log) {
         cfg.decision_log = opts.sim_decision_log.get_value();
+    }
+    if (opts.sim_cluster) {
+        cfg.cluster = opts.sim_cluster.get_value();
+    }
+    cfg.node = opts.sim_node.get_value();
+    cfg.nodes = opts.sim_nodes.get_value();
+    if (opts.sim_address) {
+        cfg.address = opts.sim_address.get_value();
+    }
+    if (cfg.node >= cfg.nodes || (cfg.nodes > 1 && cfg.cluster.empty())) {
+        throw std::invalid_argument("--sim-node must be below --sim-nodes, and more than one node needs --sim-cluster");
     }
     sim::configure(std::move(cfg));
 }

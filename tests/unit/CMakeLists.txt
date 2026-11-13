@@ -565,6 +565,12 @@ seastar_add_test (scheduling_group_nesting
 seastar_add_test (timer
   SOURCES timer_test.cc)
 
+seastar_add_test (sim_net
+  KIND CUSTOM
+  SOURCES sim_net.cc
+  LIBRARIES seastar_private
+  RUN_ARGS -c 2 --sim-mode deterministic --sim-seed 1 --network-stack sim)
+
 seastar_add_test (sim_bugs
   KIND CUSTOM
   SOURCES sim_bugs.cc
