@@ -538,6 +538,16 @@ struct cluster_state {
     // 0 until the first process maps the state.
     std::atomic<int64_t> virtual_ns{0};
     slot_state slots[max_slots] = {};
+    // Nemesis (see nemesis_tick()): virtual time of the next tick (0 before
+    // the first), the node cut off from the others (-1 for none) and when
+    // the partition heals, and connection resets requested of the
+    // simulated network.
+    int64_t nemesis_next_ns = 0;
+    // Node + 1 cut off from the others, 0 for none (the state starts zeroed).
+    int32_t isolated = 0;
+    int64_t heal_at = 0;
+    uint32_t resets_pending = 0;
+    uint64_t reset_choice = 0;
 };
 
 }
@@ -636,6 +646,26 @@ int64_t read_virtual_time() noexcept {
 
 int64_t virtual_now() noexcept {
     return state().virtual_ns.load(std::memory_order_relaxed);
+}
+
+bool internal::link_blocked(unsigned a, unsigned b) noexcept {
+    auto iso = state().isolated;
+    return a != b && iso > 0 && (unsigned(iso - 1) == a || unsigned(iso - 1) == b);
+}
+
+int64_t internal::partition_heal_time() noexcept {
+    return state().isolated > 0 ? state().heal_at : pacer::no_deadline;
+}
+
+bool internal::take_connection_reset(uint64_t& choice) noexcept {
+    auto& st = state();
+    if (st.resets_pending == 0) {
+        return false;
+    }
+    --st.resets_pending;
+    choice = st.reset_choice;
+    sim_logger.info("nemesis: resetting a connection");
+    return true;
 }
 
 void internal::account_task() noexcept {
@@ -822,6 +852,9 @@ void notify(cluster_state& st) noexcept {
     futex(&st.turn_seq, FUTEX_WAKE, INT32_MAX);
 }
 
+void nemesis_tick(cluster_state& st, int64_t now) noexcept;
+int64_t nemesis_deadline(cluster_state& st) noexcept;
+
 // Picks the next slot to run.  Runnable slots are those running and not
 // parked (or parked but woken).  If none is runnable, time jumps to the
 // earliest deadline and the slots parked until then become runnable.
@@ -835,6 +868,7 @@ void pick_next(cluster_state& st) noexcept {
     // Virtual time also moves while shards run (each clock read costs a
     // little), so parked slots whose deadline passed become runnable.
     auto now = st.virtual_ns.load(std::memory_order_relaxed);
+    nemesis_tick(st, now);
     for (unsigned s = 0; s < n; ++s) {
         if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
             st.slots[s].woken = true;
@@ -851,6 +885,9 @@ void pick_next(cluster_state& st) noexcept {
                 earliest = std::min(earliest, st.slots[s].parked);
             }
         }
+        // Nemesis events are deadlines too: a partition heal must wake the
+        // slots waiting for data held back by it.
+        earliest = std::min(earliest, nemesis_deadline(st));
         if (earliest == pacer::no_deadline) {
             // Every slot waits for something outside the simulation (a
             // real socket, a signal); let them all wait for real.
@@ -860,11 +897,20 @@ void pick_next(cluster_state& st) noexcept {
         }
         advance_virtual_time(earliest);
         now = st.virtual_ns.load(std::memory_order_relaxed);
+        nemesis_tick(st, now);
         for (unsigned s = 0; s < n; ++s) {
             if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
                 st.slots[s].woken = true;
-                ++count;
             }
+        }
+        for (unsigned s = 0; s < n; ++s) {
+            count += runnable(s);
+        }
+        if (count == 0) {
+            // Only the nemesis acted; jump on.  (Each tick moves its next
+            // event forward, so this ends.)
+            pick_next(st);
+            return;
         }
     }
     // Decided by the shard holding the turn, so the pick is in its hash.
@@ -877,6 +923,135 @@ void pick_next(cluster_state& st) noexcept {
     }
     sim_logger.trace("pacer: now={} turn={}", now, st.turn.load(std::memory_order_relaxed));
     notify(st);
+}
+
+// ---- Nemesis ---------------------------------------------------------------
+//
+// Faults injected into a simulated cluster at decided virtual times.  The
+// decisions are taken by whichever slot runs pick_next() when a tick is due
+// -- a deterministic choice -- from its nemesis stream.  Settings come from
+// the file named by SEASTAR_SIM_NEMESIS (key=value lines), which the
+// conductor writes for every node.
+
+struct nemesis_config {
+    bool enabled = false;
+    int64_t interval_ns = 1'000'000'000;
+    double partition = 0;           // chance per tick to cut a node off
+    int64_t partition_min_ns = 100'000'000;
+    int64_t partition_max_ns = 10'000'000'000;
+    double reset = 0;               // chance per tick to reset a connection
+};
+
+nemesis_config& nemesis() noexcept {
+    static nemesis_config cfg = [] {
+        nemesis_config c;
+        auto path = ::getenv("SEASTAR_SIM_NEMESIS");
+        if (!path) {
+            return c;
+        }
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos || line[0] == '#') {
+                continue;
+            }
+            auto k = line.substr(0, eq);
+            auto v = std::strtod(line.c_str() + eq + 1, nullptr);
+            if (k == "interval_ms") {
+                c.interval_ns = int64_t(v * 1e6);
+            } else if (k == "partition") {
+                c.partition = v;
+            } else if (k == "partition_min_ms") {
+                c.partition_min_ns = int64_t(v * 1e6);
+            } else if (k == "partition_max_ms") {
+                c.partition_max_ns = int64_t(v * 1e6);
+            } else if (k == "reset") {
+                c.reset = v;
+            }
+        }
+        c.enabled = c.partition > 0 || c.reset > 0;
+        return c;
+    }();
+    return cfg;
+}
+
+void wake_all(cluster_state& st) noexcept {
+    for (unsigned s = 0; s < st.expected; ++s) {
+        if (st.slots[s].running && st.slots[s].parked >= 0) {
+            st.slots[s].woken = true;
+        }
+    }
+}
+
+// Runs the nemesis ticks due by now.  Called with the state locked by the
+// slot picking the next turn.
+// Nodes with a running slot.
+unsigned live_nodes(cluster_state& st) noexcept {
+    unsigned live = 0;
+    auto shards = st.expected / std::max(global_config.nodes, 1u);
+    for (unsigned node = 0; node < global_config.nodes; ++node) {
+        for (unsigned sh = 0; sh < shards; ++sh) {
+            if (st.slots[node * shards + sh].running) {
+                ++live;
+                break;
+            }
+        }
+    }
+    return live;
+}
+
+void nemesis_tick(cluster_state& st, int64_t now) noexcept {
+    auto& n = nemesis();
+    if (!n.enabled || global_config.nodes < 2) {
+        return;
+    }
+    if (live_nodes(st) < 2) {
+        // Nothing left to partition; heal and stop, so a cluster that is
+        // shutting down does not tick on forever.
+        if (st.isolated > 0) {
+            st.isolated = 0;
+            wake_all(st);
+        }
+        st.nemesis_next_ns = INT64_MAX;
+        return;
+    }
+    if (st.nemesis_next_ns == 0) {
+        st.nemesis_next_ns = now + n.interval_ns;
+    }
+    if (st.isolated > 0 && now >= st.heal_at) {
+        sim_logger.info("nemesis: partition of node {} heals", st.isolated - 1);
+        st.isolated = 0;
+        wake_all(st);
+    }
+    while (now >= st.nemesis_next_ns) {
+        st.nemesis_next_ns += n.interval_ns;
+        if (st.isolated == 0 && chance(stream::nemesis, n.partition)) {
+            st.isolated = int32_t(decide(stream::nemesis, global_config.nodes)) + 1;
+            auto lo = std::log(double(n.partition_min_ns)), hi = std::log(double(std::max(n.partition_max_ns, n.partition_min_ns)));
+            auto d = int64_t(std::exp(lo + unit(next(stream::nemesis)) * (hi - lo)));
+            st.heal_at = now + d;
+            sim_logger.info("nemesis: node {} is cut off from the others for {}ms", st.isolated - 1, d / 1'000'000);
+            wake_all(st);
+        }
+        if (chance(stream::nemesis, n.reset)) {
+            ++st.resets_pending;
+            st.reset_choice = next(stream::nemesis);
+            wake_all(st);
+        }
+    }
+}
+
+// Earliest nemesis event, for time jumps.
+int64_t nemesis_deadline(cluster_state& st) noexcept {
+    if (!nemesis().enabled || global_config.nodes < 2) {
+        return pacer::no_deadline;
+    }
+    auto d = (st.nemesis_next_ns && st.nemesis_next_ns != INT64_MAX) ? st.nemesis_next_ns : pacer::no_deadline;
+    if (st.isolated > 0) {
+        d = std::min(d, st.heal_at);
+    }
+    return d;
 }
 
 // Called and returns with the state locked.
@@ -934,10 +1109,9 @@ void startup_sequencer::leave(unsigned shard) noexcept {
 }
 
 void pacer::start(unsigned shard) noexcept {
-    startup_sequencer::leave(shard);
     auto& st = state();
     auto slot = my_slot(shard);
-    locked g(st);
+    lock(st);
     if (st.expected == 0) {
         st.expected = global_config.nodes * this_smp_shard_count();
     }
@@ -956,7 +1130,14 @@ void pacer::start(unsigned shard) noexcept {
     if (++st.started == st.expected) {
         pick_next(st);
     }
+    unlock(st);
+    // Only now let the next shard of this node finish its startup: if it
+    // registered concurrently, which shard registers last -- and so takes
+    // the first decision -- would depend on real timing.
+    startup_sequencer::leave(shard);
+    lock(st);
     wait_turn(st, slot);
+    unlock(st);
 }
 
 void pacer::yield(unsigned shard) noexcept {

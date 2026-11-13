@@ -29,6 +29,7 @@
 #include "core/sim_internal.hh"
 #include <seastar/core/reactor.hh>
 #include <seastar/core/smp.hh>
+#include <seastar/core/sleep.hh>
 #include <seastar/core/internal/poll.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/stack.hh>
@@ -171,6 +172,10 @@ struct conn_entry {
     sim_addr addr[2];
     // Side i let go of the connection (its socket was destroyed).
     uint32_t released[2];
+    // Node of each side, for partitions.
+    uint32_t node[2];
+    // Reset by the nemesis: reads end, writes fail.
+    uint32_t reset;
     // ring[i] is written by side i.
     ring rings[2];
 };
@@ -211,6 +216,9 @@ unsigned node() noexcept {
     return sim::get_config().node;
 }
 
+// Resets the choice-th connection in use (if any): both ends see it close.
+void reset_connection(uint64_t choice);
+
 // --- waiting --------------------------------------------------------------
 
 // Pending operations of this shard, retried whenever the shard polls.
@@ -242,6 +250,10 @@ public:
         bool did = false;
         // Next deadline is recomputed by the waiters (see wait_until()).
         sim::internal::net_deadline() = sim::internal::pacer::no_deadline;
+        uint64_t choice;
+        while (sim::internal::take_connection_reset(choice)) {
+            reset_connection(choice);
+        }
         for (auto it = _pending.begin(); it != _pending.end();) {
             if ((*it)()) {
                 it = _pending.erase(it);
@@ -288,6 +300,15 @@ public:
             return temporary_buffer<char>();
         }
         auto& c = net().conns[_conn];
+        if (c.reset) {
+            _eof = true;
+            return temporary_buffer<char>();
+        }
+        if (sim::internal::link_blocked(c.node[0], c.node[1])) {
+            // Held back by a partition until it heals.
+            wait_until(sim::internal::partition_heal_time());
+            return std::nullopt;
+        }
         auto& r = c.rings[1 - _side];
         auto h = r.peek();
         if (!h) {
@@ -365,7 +386,7 @@ public:
     }
 
     virtual future<> put(std::span<temporary_buffer<char>> data) override {
-        if (net().conns[_conn].released[1 - _side]) {
+        if (net().conns[_conn].released[1 - _side] || net().conns[_conn].reset) {
             return make_exception_future<>(std::system_error(EPIPE, std::system_category()));
         }
         // Keep the buffers alive until they are written.
@@ -485,6 +506,27 @@ public:
     }
 };
 
+void reset_connection(uint64_t choice) {
+    auto& st = net();
+    unsigned count = 0;
+    for (auto& c : st.conns) {
+        count += c.in_use && !c.reset;
+    }
+    if (count == 0) {
+        return;
+    }
+    auto k = choice % count;
+    for (auto& c : st.conns) {
+        if (c.in_use && !c.reset && k-- == 0) {
+            c.reset = 1;
+            simnet_logger.info("nemesis: reset connection {} -> {}", from_sim(c.addr[0]), from_sim(c.addr[1]));
+            sim::internal::pacer::wake_slot(c.slot[0], sim::internal::pacer::no_deadline);
+            sim::internal::pacer::wake_slot(c.slot[1], sim::internal::pacer::no_deadline);
+            return;
+        }
+    }
+}
+
 // --- listening and connecting --------------------------------------------
 
 sim_addr node_address(unsigned n) {
@@ -522,6 +564,10 @@ public:
             return std::nullopt;
         }
         auto conn = l.queue[i] - 1;
+        if (sim::internal::link_blocked(net().conns[conn].node[0], l.node)) {
+            wait_until(sim::internal::partition_heal_time());
+            return std::nullopt;
+        }
         ++l.q_head;
         auto& c = net().conns[conn];
         return accept_result{connected_socket(std::make_unique<sim_connected_socket_impl>(conn, 1)), from_sim(c.addr[0])};
@@ -583,6 +629,13 @@ future<connected_socket> do_connect(socket_address sa, socket_address local) {
     if (candidates.empty()) {
         return make_exception_future<connected_socket>(std::system_error(ECONNREFUSED, std::system_category()));
     }
+    if (sim::internal::link_blocked(node(), st.listeners[candidates[0]].node)) {
+        // Across a partition the handshake goes unanswered: fail after a
+        // while, not at once (callers retry, and must not spin).
+        return seastar::sleep(std::chrono::milliseconds(500)).then([] {
+            return make_exception_future<connected_socket>(std::system_error(ETIMEDOUT, std::system_category()));
+        });
+    }
     unsigned conn = max_conns;
     for (unsigned i = 0; i < max_conns; ++i) {
         if (!st.conns[i].in_use) {
@@ -631,6 +684,8 @@ future<connected_socket> do_connect(socket_address sa, socket_address local) {
     c.in_use = 1;
     c.slot[0] = sim::internal::my_slot();
     c.slot[1] = st.listeners[chosen].slot;
+    c.node[0] = node();
+    c.node[1] = st.listeners[chosen].node;
     c.addr[0] = src;
     c.addr[1] = dst;
     for (auto& r : c.rings) {

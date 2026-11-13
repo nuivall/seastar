@@ -108,7 +108,7 @@ future<connected_socket> connect_retry(socket_address server) {
         try {
             co_return co_await seastar::connect(server);
         } catch (std::system_error& e) {
-            if (e.code().value() != ECONNREFUSED || i == 1000) {
+            if ((e.code().value() != ECONNREFUSED && e.code().value() != ETIMEDOUT) || i == 1000) {
                 throw;
             }
         }

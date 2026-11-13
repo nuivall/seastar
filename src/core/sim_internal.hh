@@ -150,6 +150,14 @@ void advance_virtual_time(int64_t t) noexcept;
 /// that ran.
 void account_task() noexcept;
 
+/// Simulated cluster faults (the nemesis, see sim.cc): whether traffic
+/// between two nodes is cut off by a partition, when the partition heals,
+/// and whether a connection reset is pending (if so, `choice` decides
+/// which connection).  Only for the slot holding the turn.
+bool link_blocked(unsigned node_a, unsigned node_b) noexcept;
+int64_t partition_heal_time() noexcept;
+bool take_connection_reset(uint64_t& choice) noexcept;
+
 /// Deterministic mode: this shard's slot in the simulation (node * shards
 /// + shard).
 unsigned my_slot() noexcept;
