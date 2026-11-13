@@ -58,7 +58,7 @@
 #include <seastar/core/internal/uname.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/coroutine.hh>
-#include <seastar/core/sim.hh>
+#include "core/sim_internal.hh"
 #include <seastar/core/reactor_config.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/shard_id.hh>
@@ -1338,6 +1338,9 @@ void reactor_backend_sim::wait_and_process_events(const sigset_t* active_sigmask
     if (!_completions.empty()) {
         deadline = std::min(deadline, _completions.front().due);
     }
+    seastar_logger.trace("sim backend: park at {} until {} (timer {}, io {} pending, first due {}, net {})",
+            sim::virtual_now(), deadline, _hrtimer_deadline, _completions.size(),
+            _completions.empty() ? -1 : _completions.front().due, sim::internal::net_deadline());
     if (!sim::internal::pacer::park(_r._id, deadline)) {
         // Nothing will happen in virtual time; wait for the outside world.
         wait_and_process(-1, active_sigmask);

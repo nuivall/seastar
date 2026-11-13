@@ -84,7 +84,7 @@
 #include <sys/utsname.h>
 #include <linux/falloc.h>
 #include <seastar/core/internal/reactor_trace.hh>
-#include <seastar/core/sim.hh>
+#include "core/sim_internal.hh"
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
@@ -679,7 +679,12 @@ void timer<Clock>::arm(time_point until, std::optional<duration> period) noexcep
     arm_state(until, period);
     if constexpr (!std::is_same_v<Clock, manual_clock>) {
         if (sim::active()) [[unlikely]] {
-            _expiry += std::chrono::duration_cast<duration>(sim::timer_jitter());
+            // Saturating: a timer armed for time_point::max() (no timeout)
+            // must stay there, not overflow into the past and fire at once.
+            auto jitter = std::chrono::duration_cast<duration>(sim::timer_jitter());
+            if (_expiry <= time_point::max() - jitter) {
+                _expiry += jitter;
+            }
         }
     }
     engine().add_timer(this);
@@ -691,7 +696,12 @@ void timer<Clock>::readd_periodic() noexcept {
     arm_state(Clock::now() + _period.value(), {_period.value()});
     if constexpr (!std::is_same_v<Clock, manual_clock>) {
         if (sim::active()) [[unlikely]] {
-            _expiry += std::chrono::duration_cast<duration>(sim::timer_jitter());
+            // Saturating: a timer armed for time_point::max() (no timeout)
+            // must stay there, not overflow into the past and fire at once.
+            auto jitter = std::chrono::duration_cast<duration>(sim::timer_jitter());
+            if (_expiry <= time_point::max() - jitter) {
+                _expiry += jitter;
+            }
         }
     }
     engine().queue_timer(this);
@@ -2814,6 +2824,9 @@ bool reactor::task_queue::run_tasks() {
         SEASTAR_REACTOR_TRACE(task_end, _id, _tasks_processed);
         ++_tasks_processed;
         ++r._global_tasks_processed;
+        if (sim::deterministic()) [[unlikely]] {
+            sim::internal::account_task();
+        }
         // check at end of loop, to allow at least one task to run
         if (internal::scheduler_need_preempt()) {
             if (_q.size() <= r._cfg.max_task_backlog) {
@@ -3610,6 +3623,10 @@ reactor::pollers_enter_interrupt_mode() {
     for (auto i = _pollers.begin(); i != _pollers.end(); ++i) {
         auto ok = (*i)->try_enter_interrupt_mode();
         if (!ok) {
+            if (sim::deterministic()) [[unlikely]] {
+                auto& poller = **i;
+                seastar_logger.trace("sim: {} keeps the shard from going idle", typeid(poller).name());
+            }
             while (i != _pollers.begin()) {
                 (*--i)->exit_interrupt_mode();
             }

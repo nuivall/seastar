@@ -26,7 +26,7 @@
 // needs no locking.  Delivery times and the shard a connection lands on
 // are decisions, and readers wake at the virtual time data arrives.
 
-#include <seastar/core/sim.hh>
+#include "core/sim_internal.hh"
 #include <seastar/core/reactor.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/internal/poll.hh>
@@ -218,9 +218,22 @@ class waiters {
     std::deque<std::function<bool()>> _pending;
     std::optional<internal::poller> _poller;
 public:
+    // Lets the shard go idle (park) unless something is deliverable now;
+    // net_deadline() tells the sim backend when to wake it.  (A simple
+    // poller never lets the shard idle, which in deterministic mode
+    // freezes virtual time.)
+    struct waiters_pollfn final : public pollfn {
+        waiters& w;
+        explicit waiters_pollfn(waiters& w) : w(w) {}
+        virtual bool poll() override { return w.poll(); }
+        virtual bool pure_poll() override { return sim::internal::net_deadline() <= now(); }
+        virtual bool try_enter_interrupt_mode() override { return sim::internal::net_deadline() > now(); }
+        virtual void exit_interrupt_mode() override {}
+    };
+
     void add(std::function<bool()> try_complete) {
         if (!_poller) {
-            _poller.emplace(internal::poller::simple([this] { return poll(); }));
+            _poller.emplace(std::make_unique<waiters_pollfn>(*this));
         }
         _pending.push_back(std::move(try_complete));
         sim::internal::net_deadline() = std::min(sim::internal::net_deadline(), now());

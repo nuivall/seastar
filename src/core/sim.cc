@@ -19,12 +19,13 @@
  * Copyright (C) 2026 ScyllaDB
  */
 
-#include <seastar/core/sim.hh>
+#include "core/sim_internal.hh"
 #include <seastar/core/reactor.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/util/log.hh>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -97,7 +98,7 @@ struct generator {
 
 constexpr size_t stream_count = size_t(stream::count_);
 
-const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net"};
+const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"};
 static_assert(std::size(stream_names) == stream_count);
 
 class shard_source {
@@ -244,6 +245,7 @@ void write_repro_header() {
     std::fprintf(f, "max-timer-jitter-us %ld\n", long(global_config.max_timer_jitter.count()));
     std::fprintf(f, "max-io-latency-us %ld\n", long(global_config.max_io_latency.count()));
     std::fprintf(f, "clock-read-cost-ns %ld\n", long(global_config.clock_read_cost.count()));
+    std::fprintf(f, "task-cost-ns %ld\n", long(global_config.task_cost.count()));
     for (auto& o : global_config.overrides) {
         std::fprintf(f, "override %u %s %lu %016lx\n", o.shard, stream_names[size_t(o.s)], o.index, o.value);
     }
@@ -310,6 +312,10 @@ config load_repro(const std::string& path) {
             long v;
             ls >> v;
             cfg.clock_read_cost = std::chrono::nanoseconds(v);
+        } else if (key == "task-cost-ns") {
+            long v;
+            ls >> v;
+            cfg.task_cost = std::chrono::nanoseconds(v);
         } else if (key == "override") {
             config::decision_override o;
             std::string name, value;
@@ -420,22 +426,43 @@ std::chrono::nanoseconds timer_jitter() noexcept {
 namespace {
 
 int64_t decide_preempt_countdown() noexcept {
-    // Log-uniform, from 1 up to 2^16 preemption checks at chaos 0 and up to
-    // 2^5 at chaos 1: short quotas explore interleavings inside tight
-    // loops, long ones let work make progress.
-    unsigned max_bits = 17 - unsigned(11 * std::clamp(global_config.chaos, 0.0, 1.0));
-    unsigned bits = decide(stream::preempt, max_bits);
+    // Log-uniform between 2^min_bits and 2^max_bits preemption checks:
+    // 2^14..2^20 at chaos 0, close to a real task quota, so work runs at
+    // nearly normal speed (every preemption costs a pass of the event loop
+    // and a pacer turn); down to 1..2^5 at chaos 1, to explore
+    // interleavings inside tight loops.
+    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    unsigned min_bits = unsigned(14 * (1 - c));
+    unsigned max_bits = 20 - unsigned(15 * c);
+    unsigned bits = min_bits + decide(stream::preempt, max_bits - min_bits + 1);
     return int64_t(1) + int64_t(decide(stream::preempt, uint64_t(1) << bits));
 }
 
 }
 
-std::chrono::nanoseconds io_latency() noexcept {
-    auto max_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(global_config.max_io_latency).count();
-    if (max_ns <= 0) {
-        return {};
+namespace {
+
+// Log-uniform in [lo, hi] nanoseconds.
+int64_t log_uniform(stream st, int64_t lo, int64_t hi) noexcept {
+    if (hi <= lo) {
+        return hi;
     }
-    return std::chrono::nanoseconds(decide(stream::io, uint64_t(max_ns) + 1));
+    double x = std::log(double(lo)) + unit(next(st)) * (std::log(double(hi)) - std::log(double(lo)));
+    return std::clamp(int64_t(std::exp(x)), lo, hi);
+}
+
+}
+
+std::chrono::nanoseconds io_latency() noexcept {
+    // Like an NVMe device: most requests take 10-100us; a tail, more
+    // likely at higher chaos, takes up to the maximum.  (Large sequential
+    // writes, e.g. commitlog segment preallocation, must still finish in
+    // roughly real time, or they time out.)
+    auto max_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(global_config.max_io_latency).count();
+    if (chance(stream::io, 0.1 * global_config.chaos)) {
+        return std::chrono::nanoseconds(log_uniform(stream::io, 100'000, std::max<int64_t>(max_ns, 100'000)));
+    }
+    return std::chrono::nanoseconds(log_uniform(stream::io, 10'000, std::min<int64_t>(max_ns, 100'000)));
 }
 
 summary local_summary() noexcept {
@@ -611,6 +638,10 @@ int64_t virtual_now() noexcept {
     return state().virtual_ns.load(std::memory_order_relaxed);
 }
 
+void internal::account_task() noexcept {
+    state().virtual_ns.fetch_add(global_config.task_cost.count(), std::memory_order_relaxed);
+}
+
 void internal::advance_virtual_time(int64_t t) noexcept {
     auto& vns = state().virtual_ns;
     int64_t cur = vns.load(std::memory_order_relaxed);
@@ -652,13 +683,32 @@ bool virtualized(clockid_t clk) noexcept {
     }
 }
 
+// With SEASTAR_SIM_CLOCK set in the environment, clocks are virtual from
+// the first read on, before --sim-mode is even parsed: programs read the
+// clock during static initialization and in main(), and a real time read
+// there would make the run differ from the next one.  Launchers of
+// deterministic runs (scripts/determinism/*) set it.
+bool virtual_from_start() noexcept {
+    static const bool v = ::getenv("SEASTAR_SIM_CLOCK") != nullptr;
+    return v;
+}
+
+// Until configure() runs (and global_config is constructed), the defaults.
+constexpr int64_t default_start_time_ns = int64_t(1767225600) * 1000000000;
+
 int64_t virtual_clock_ns(clockid_t clk) noexcept {
     int64_t mono = seastar::sim::read_virtual_time();
+    if (mono < seastar::sim::virtual_epoch) {
+        // Before configure() set the clock up.
+        mono = seastar::sim::virtual_epoch;
+    }
     switch (clk) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:
-    case CLOCK_TAI:
-        return seastar::sim::global_config.start_time_ns + (mono - seastar::sim::virtual_epoch);
+    case CLOCK_TAI: {
+        auto start = seastar::sim::deterministic() ? seastar::sim::global_config.start_time_ns : default_start_time_ns;
+        return start + (mono - seastar::sim::virtual_epoch);
+    }
     default:
         return mono;
     }
@@ -670,7 +720,7 @@ extern "C" {
 
 [[gnu::visibility("default")]]
 int clock_gettime(clockid_t clk, struct timespec* ts) {
-    if (seastar::sim::deterministic() && virtualized(clk)) [[unlikely]] {
+    if ((seastar::sim::deterministic() || virtual_from_start()) && virtualized(clk)) [[unlikely]] {
         int64_t ns = virtual_clock_ns(clk);
         ts->tv_sec = ns / 1000000000;
         ts->tv_nsec = ns % 1000000000;
@@ -831,13 +881,23 @@ void pick_next(cluster_state& st) noexcept {
 
 // Called and returns with the state locked.
 void wait_turn(cluster_state& st, unsigned slot) noexcept {
+    bool warned = false;
     while (true) {
         auto seq = st.turn_seq.load(std::memory_order_acquire);
-        if (st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1) {
+        auto turn = st.turn.load(std::memory_order_relaxed);
+        if (turn == int32_t(slot) + 1) {
             return;
         }
         unlock(st);
-        futex(&st.turn_seq, FUTEX_WAIT, seq);
+        // A diagnostic only: the real-time timeout never affects decisions.
+        struct timespec timeout = {10, 0};
+        auto r = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&st.turn_seq), FUTEX_WAIT, seq, &timeout, nullptr, 0);
+        if (r == -1 && errno == ETIMEDOUT && !warned && turn > 0) {
+            warned = true;
+            sim_logger.warn("slot {} has held the turn for over 10s of real time; if it does not finish, it is"
+                    " blocked outside the reactor (a mutex, a blocking syscall, waiting for another shard's thread),"
+                    " which cannot work when shards run one at a time", turn - 1);
+        }
         lock(st);
     }
 }
