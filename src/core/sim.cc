@@ -640,6 +640,10 @@ struct cluster_state {
     int64_t heal_at = 0;
     uint32_t resets_pending = 0;
     uint64_t reset_choice = 0;
+    // Node + 1 whose next storage I/O (write, for ENOSPC) fails with
+    // disk_fault_errno; 0 if none.
+    int32_t disk_fault_node = 0;
+    int32_t disk_fault_errno = 0;
     // Node + 1 to crash at its next turn; node + 1 down until it has
     // restarted, and the virtual time at which it does; restarts so far
     // per node (mixed into the seeds of each incarnation).
@@ -951,6 +955,18 @@ void* __cxa_allocate_exception(size_t size) noexcept {
 void _exit(int status) {
     seastar::sim::internal::release_node_on_exit();
     ::syscall(SYS_exit_group, status);
+    __builtin_unreachable();
+}
+
+// A node that aborts on purpose (e.g. Scylla when its commit log cannot
+// sync) gives up its place too, so the rest of the cluster goes on, as
+// after an exit.  Crashes by other signals (a segfault) still stop the
+// simulation.
+[[gnu::visibility("default")]]
+void abort() noexcept {
+    static auto fn = reinterpret_cast<void (*)()>(dlsym(RTLD_NEXT, "abort"));
+    seastar::sim::internal::release_node_on_exit();
+    fn();
     __builtin_unreachable();
 }
 
@@ -1301,8 +1317,8 @@ struct nemesis_config {
     // defaulting to fault_probability.
     std::map<std::string, double, std::less<>> points;
     double point_probability = 0.01;
-    // Chance that a storage I/O fails with EIO, and that a write fails with
-    // ENOSPC (on the target nodes).
+    // Chance per tick that the next storage I/O of a target node fails
+    // with EIO, and that its next write fails with ENOSPC.
     double disk_error = 0;
     double disk_full = 0;
     // Each node's wall clock is off by up to this much (decided from the
@@ -1365,7 +1381,7 @@ nemesis_config& nemesis() noexcept {
                 c.start_ns = int64_t(v * 1e6);
             }
         }
-        c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0;
+        c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0 || c.disk_error > 0 || c.disk_full > 0;
         for (auto& [name, p] : c.points) {
             if (p < 0) {
                 p = c.point_probability;
@@ -1440,6 +1456,13 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
             st.heal_at = now + d;
             sim_logger.info("nemesis: node {} is cut off from the others for {}ms", st.isolated - 1, d / 1'000'000);
             wake_all(st);
+        }
+        if (st.disk_fault_node == 0 && chance(stream::nemesis, n.disk_error + n.disk_full)) {
+            st.disk_fault_node = int32_t(decide(stream::nemesis, targets)) + 1;
+            st.disk_fault_errno = chance(stream::nemesis, n.disk_full / (n.disk_error + n.disk_full)) ? ENOSPC : EIO;
+            sim_logger.info("nemesis: the next storage {} of node {} will fail with {}",
+                    st.disk_fault_errno == ENOSPC ? "write" : "I/O", st.disk_fault_node - 1,
+                    st.disk_fault_errno == ENOSPC ? "ENOSPC" : "EIO");
         }
         if (chance(stream::nemesis, n.reset)) {
             ++st.resets_pending;
@@ -1814,21 +1837,17 @@ bool fault(std::string_view name) noexcept {
 }
 
 int storage_fault(bool write) noexcept {
-    auto& plan = internal::nemesis();
-    if (!deterministic() || (plan.disk_error <= 0 && plan.disk_full <= 0)
-            || (plan.targets && global_config.node >= plan.targets)
-            || virtual_now() < virtual_epoch + plan.start_ns) {
+    // Armed by a nemesis tick (see the disk_error and disk_full plan keys).
+    auto& st = state();
+    if (!deterministic() || st.disk_fault_node != int32_t(global_config.node) + 1
+            || (st.disk_fault_errno == ENOSPC && !write)) {
         return 0;
     }
-    if (write && plan.disk_full > 0 && chance(stream::fault, plan.disk_full)) {
-        sim_logger.info("nemesis: disk full, a write fails with ENOSPC");
-        return ENOSPC;
-    }
-    if (plan.disk_error > 0 && chance(stream::fault, plan.disk_error)) {
-        sim_logger.info("nemesis: disk error, a {} fails with EIO", write ? "write" : "read");
-        return EIO;
-    }
-    return 0;
+    auto err = st.disk_fault_errno;
+    st.disk_fault_node = 0;
+    sim_logger.info("nemesis: disk {}, a {} fails with {}", err == ENOSPC ? "full" : "error",
+            write ? "write" : "read", err == ENOSPC ? "ENOSPC" : "EIO");
+    return err;
 }
 
 std::vector<std::string> fault_points() {
