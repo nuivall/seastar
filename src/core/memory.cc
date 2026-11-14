@@ -1805,8 +1805,8 @@ void *allocate_slowpath(size_t size) {
 // SEASTAR_SIM_ALLOC_LOG=<prefix>, each reactor thread writes the sizes of
 // its first SEASTAR_SIM_ALLOC_LOG_LIMIT (default 4M) allocations to
 // <prefix>.<thread>.<n> (n counts restarts), as (size: u32, with the top
-// bit set for aligned allocations; the shard's free pages before it: u32); SEASTAR_SIM_ALLOC_BACKTRACE_AT=<n> prints
-// a backtrace of allocation n to stderr.  Diffing the logs of two runs
+// bit set for aligned allocations; the shard's free pages before it: u32); SEASTAR_SIM_ALLOC_BACKTRACE_AT=<n> (or
+// <a>-<b>) prints backtraces of allocation n (a to b) to stderr.  Diffing the logs of two runs
 // finds the first allocation whose size depends on something outside the
 // seed.
 namespace sim_alloc_log {
@@ -1814,7 +1814,16 @@ namespace sim_alloc_log {
 struct settings {
     const char* prefix = std::getenv("SEASTAR_SIM_ALLOC_LOG");
     uint64_t limit = std::getenv("SEASTAR_SIM_ALLOC_LOG_LIMIT") ? std::strtoull(std::getenv("SEASTAR_SIM_ALLOC_LOG_LIMIT"), nullptr, 10) : 4u << 20;
-    uint64_t backtrace_at = std::getenv("SEASTAR_SIM_ALLOC_BACKTRACE_AT") ? std::strtoull(std::getenv("SEASTAR_SIM_ALLOC_BACKTRACE_AT"), nullptr, 10) : UINT64_MAX;
+    // n, or a range a-b.
+    uint64_t backtrace_at = UINT64_MAX;
+    uint64_t backtrace_to = 0;
+    settings() {
+        if (auto e = std::getenv("SEASTAR_SIM_ALLOC_BACKTRACE_AT")) {
+            char* end;
+            backtrace_at = std::strtoull(e, &end, 10);
+            backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : backtrace_at;
+        }
+    }
 };
 settings& get() {
     static settings s;
@@ -1841,7 +1850,7 @@ thread_local uint64_t count = 0;
             fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         }
     }
-    if (count == get().backtrace_at) {
+    if (count >= get().backtrace_at && count <= get().backtrace_to) {
         char line[4096];
         int len = std::snprintf(line, sizeof(line), "sim alloc %lu size %zu:", count, size);
         seastar::backtrace([&] (frame f) {

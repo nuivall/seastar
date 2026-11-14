@@ -1142,7 +1142,15 @@ int futex(std::atomic<uint32_t>* addr, int op, uint32_t val) noexcept {
     return ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), op, val, nullptr, nullptr, 0);
 }
 
+// Re-entrant per thread: an abort while the lock is held (a replay that does
+// not reproduce aborts in check_and_record()) still releases the node's
+// slots (see release_node_on_exit()).
+thread_local unsigned lock_depth = 0;
+
 void lock(cluster_state& st) noexcept {
+    if (lock_depth++) {
+        return;
+    }
     while (st.lock.exchange(1, std::memory_order_acquire)) {
         while (st.lock.load(std::memory_order_relaxed)) {
             ::sched_yield();
@@ -1151,6 +1159,9 @@ void lock(cluster_state& st) noexcept {
 }
 
 void unlock(cluster_state& st) noexcept {
+    if (--lock_depth) {
+        return;
+    }
     st.lock.store(0, std::memory_order_release);
 }
 
