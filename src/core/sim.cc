@@ -644,6 +644,9 @@ struct cluster_state {
     // disk_fault_errno; 0 if none.
     int32_t disk_fault_node = 0;
     int32_t disk_fault_errno = 0;
+    // Node + 1 whose disk the plan's disk faults hit (one per run, so that
+    // a failing disk does not take a quorum down); 0 until the first.
+    int32_t disk_victim = 0;
     // Node + 1 to crash at its next turn; node + 1 down until it has
     // restarted, and the virtual time at which it does; restarts so far
     // per node (mixed into the seeds of each incarnation).
@@ -1318,7 +1321,8 @@ struct nemesis_config {
     std::map<std::string, double, std::less<>> points;
     double point_probability = 0.01;
     // Chance per tick that the next storage I/O of a target node fails
-    // with EIO, and that its next write fails with ENOSPC.
+    // with EIO, and that its next write fails with ENOSPC; the same node in
+    // a run.
     double disk_error = 0;
     double disk_full = 0;
     // Each node's wall clock is off by up to this much (decided from the
@@ -1458,7 +1462,10 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
             wake_all(st);
         }
         if (st.disk_fault_node == 0 && chance(stream::nemesis, n.disk_error + n.disk_full)) {
-            st.disk_fault_node = int32_t(decide(stream::nemesis, targets)) + 1;
+            if (st.disk_victim == 0) {
+                st.disk_victim = int32_t(decide(stream::nemesis, targets)) + 1;
+            }
+            st.disk_fault_node = st.disk_victim;
             st.disk_fault_errno = chance(stream::nemesis, n.disk_full / (n.disk_error + n.disk_full)) ? ENOSPC : EIO;
             sim_logger.info("nemesis: the next storage {} of node {} will fail with {}",
                     st.disk_fault_errno == ENOSPC ? "write" : "I/O", st.disk_fault_node - 1,
