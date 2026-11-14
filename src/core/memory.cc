@@ -1804,7 +1804,8 @@ void *allocate_slowpath(size_t size) {
 // Debugging nondeterminism (see seastar/src/core/sim.cc): with
 // SEASTAR_SIM_ALLOC_LOG=<prefix>, each reactor thread writes the sizes of
 // its first SEASTAR_SIM_ALLOC_LOG_LIMIT (default 4M) allocations to
-// <prefix>.<tid rank>, as u32s; SEASTAR_SIM_ALLOC_BACKTRACE_AT=<n> prints
+// <prefix>.<thread>.<n> (n counts restarts), as (size: u32, with the top
+// bit set for aligned allocations; the shard's free pages before it: u32); SEASTAR_SIM_ALLOC_BACKTRACE_AT=<n> prints
 // a backtrace of allocation n to stderr.  Diffing the logs of two runs
 // finds the first allocation whose size depends on something outside the
 // seed.
@@ -1822,18 +1823,23 @@ settings& get() {
 bool enabled = get().prefix != nullptr;
 std::atomic<unsigned> threads{0};
 thread_local int fd = -1;
-thread_local uint32_t buf[4096];
+thread_local uint32_t buf[8192];
 thread_local unsigned nbuf = 0;
 thread_local uint64_t count = 0;
 
-[[gnu::noinline]] void record(size_t size) noexcept {
+[[gnu::noinline]] void record(size_t size, bool aligned = false) noexcept {
     if (!is_reactor_thread || count >= get().limit) {
         return;
     }
     if (fd < 0) {
+        // <prefix>.<thread>.<n>: the first n not taken, so a process
+        // restarted in the same directory keeps the earlier logs.
         char path[512];
-        std::snprintf(path, sizeof(path), "%s.%u", get().prefix, threads.fetch_add(1));
-        fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        auto t = threads.fetch_add(1);
+        for (unsigned n = 0; fd < 0 && n < 1000; ++n) {
+            std::snprintf(path, sizeof(path), "%s.%u.%u", get().prefix, t, n);
+            fd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        }
     }
     if (count == get().backtrace_at) {
         char line[4096];
@@ -1846,7 +1852,8 @@ thread_local uint64_t count = 0;
         line[std::min<int>(len, sizeof(line) - 2)] = '\n';
         (void)!::write(2, line, std::min<int>(len + 1, sizeof(line) - 1));
     }
-    buf[nbuf++] = uint32_t(size);
+    buf[nbuf++] = uint32_t(size) | (aligned ? 0x80000000u : 0);
+    buf[nbuf++] = cpu_mem.nr_free_pages;
     ++count;
     if (nbuf == std::size(buf) || count == get().limit) {
         if (fd >= 0) {
@@ -1934,6 +1941,9 @@ void* allocate_aligned_slowpath(size_t align, size_t size) {
 /// shares the non-inlined allocate_aligned_slowpath() fallback.
 [[gnu::always_inline]]
 inline void* allocate_aligned(size_t align, size_t size) {
+    if (__builtin_expect(sim_alloc_log::enabled, false)) {
+        sim_alloc_log::record(size, true);
+    }
     auto adjusted_size = adjust_aligned_allocation_size(align, size);
     if (__builtin_expect(!cpu_mem.maybe_sample(adjusted_size)
                 && adjusted_size <= max_small_allocation && align <= page_size, true)) {

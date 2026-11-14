@@ -50,6 +50,7 @@
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1015,6 +1016,21 @@ int fstatvfs(int fd, struct statvfs* st) {
     int r = fn(fd, st);
     if (r == 0 && entropy_virtualized()) [[unlikely]] {
         virtualize_statvfs(st);
+    }
+    return r;
+}
+
+[[gnu::visibility("default")]]
+int fstatfs(int fd, struct statfs* st) {
+    static auto fn = real_fn<int (*)(int, struct statfs*)>("fstatfs");
+    int r = fn(fd, st);
+    if (r == 0 && entropy_virtualized()) [[unlikely]] {
+        constexpr uint64_t total = uint64_t(1) << 40;
+        auto bsize = st->f_frsize ? st->f_frsize : 4096;
+        st->f_blocks = total / bsize;
+        st->f_bfree = st->f_bavail = total / 2 / bsize;
+        st->f_files = uint64_t(1) << 26;
+        st->f_ffree = uint64_t(1) << 25;
     }
     return r;
 }

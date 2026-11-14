@@ -654,8 +654,65 @@ posix_file_real_impl::dup() {
     return posix_file_impl::do_dup<posix_file_real_impl>();
 }
 
+// Debugging nondeterminism: with SEASTAR_SIM_READ_LOG=<prefix>, every
+// dma_read_bulk() is logged to <prefix>.<n> (the first n not taken) as
+// "<path> <offset> <length> <file size> <hash of the bytes>" lines, so the
+// reads of two runs
+// can be diffed.
+static void sim_log_read(int fd, uint64_t offset, size_t len) noexcept {
+    static const char* prefix = std::getenv("SEASTAR_SIM_READ_LOG");
+    if (!prefix) [[likely]] {
+        return;
+    }
+    static thread_local FILE* out = nullptr;
+    if (!out) {
+        char path[512];
+        for (unsigned n = 0; !out && n < 1000; ++n) {
+            std::snprintf(path, sizeof(path), "%s.%u", prefix, n);
+            int ofd = ::open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (ofd >= 0) {
+                out = ::fdopen(ofd, "w");
+            }
+        }
+        if (!out) {
+            return;
+        }
+    }
+    char link[64], target[1024];
+    std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    auto n = ::readlink(link, target, sizeof(target) - 1);
+    target[n > 0 ? n : 0] = 0;
+    struct stat st;
+    ::fstat(fd, &st);
+    // FNV-1a of the bytes the read will return.
+    uint64_t h = 0xcbf29ce484222325ULL;
+    char chunk[4096];
+    for (uint64_t pos = offset, end = offset + len; pos < end;) {
+        auto r = ::pread(fd, chunk, std::min<uint64_t>(sizeof(chunk), end - pos), pos);
+        if (r <= 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < r; ++i) {
+            h = (h ^ uint8_t(chunk[i])) * 0x100000001b3ULL;
+        }
+        pos += r;
+    }
+    std::fprintf(out, "%s %lu %zu %ld %016lx\n", target, offset, len, long(st.st_size), h);
+    // SEASTAR_SIM_READ_BACKTRACE_AT=<n>: also the backtrace and task trace
+    // of read n (counting from 0 in each process).
+    static const char* bt_env = std::getenv("SEASTAR_SIM_READ_BACKTRACE_AT");
+    static thread_local uint64_t count = 0;
+    if (bt_env && count == std::strtoull(bt_env, nullptr, 10)) {
+        auto s = fmt::format("backtrace: {}\ntasktrace: {}\n", current_backtrace(), current_tasktrace());
+        std::fputs(s.c_str(), out);
+    }
+    ++count;
+    std::fflush(out);
+}
+
 future<temporary_buffer<uint8_t>>
 posix_file_impl::dma_read_bulk(uint64_t offset, size_t range_size, io_intent* intent) noexcept {
+    sim_log_read(_fd, offset, range_size);
     auto front = offset & (_disk_read_dma_alignment - 1);
     offset -= front;
     range_size += front;
@@ -1298,6 +1355,13 @@ internal::alignments filesystem_alignments(
     unsigned block_size,
     unsigned long fs_type  // from statfs.f_type
 ) {
+    if (sim::deterministic()) {
+        // What the file system reports depends on the file asked about
+        // (e.g. XFS requires coarser alignment of files with shared
+        // extents, such as reflinked copies) and on the machine; a run must
+        // not.  4096 is valid everywhere.
+        return internal::alignments{.memory = 4096, .disk_read = 4096, .disk_write = 4096, .disk_overwrite = 4096}.validated();
+    }
     auto device_info = query_device_alignment_info(fd, device_id);
 
     // Initialize with generic defaults for all filesystems
@@ -1406,7 +1470,7 @@ make_file_impl(int fd, file_open_options options, int flags, struct stat st) noe
     if (i == s_fstype.end()) [[unlikely]] {
         return engine().fstatfs(fd).then([fd, options = std::move(options), flags, st = std::move(st)] (struct statfs sfs) {
             internal::fs_info fsi;
-            fsi.block_size = sfs.f_bsize;
+            fsi.block_size = sim::deterministic() ? 4096 : sfs.f_bsize;
             bool fs_nowait_works = false;
             switch (sfs.f_type) {
             case internal::fs_magic::xfs:
