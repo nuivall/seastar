@@ -38,6 +38,7 @@
 #include <sys/resource.h>
 #include <boost/container/small_vector.hpp>
 #include <seastar/core/internal/fmt.hh>
+#include <unordered_set>
 #include <seastar/util/assert.hh>
 
 #ifdef SEASTAR_HAVE_URING
@@ -972,6 +973,18 @@ reactor_backend_epoll::wait_and_process(int timeout, const sigset_t* active_sigm
     for (int i = 0; i < nr; ++i) {
         auto& evt = eevt[i];
         auto pfd = reinterpret_cast<pollable_fd_state*>(evt.data.ptr);
+        if (sim::deterministic()) {
+            // Real events arrive at real times: whatever they trigger is
+            // not decided, so the run stops being reproducible.  Say so,
+            // once per source.
+            static thread_local std::unordered_set<int> reported;
+            int fd = !pfd ? -1 : evt.data.ptr == &_steady_clock_timer_reactor_thread ? -2 : pfd->fd.get();
+            if (reported.insert(fd).second) {
+                seastar_logger.warn("sim: a real event ({}) reached the deterministic simulation;"
+                        " the run is not reproducible", fd == -1 ? "wakeup eventfd" : fd == -2 ? "steady clock timerfd"
+                        : fmt::format("fd {}", fd));
+            }
+        }
         if (!pfd) {
             char dummy[8];
             _r._notify_eventfd.read(dummy, 8);

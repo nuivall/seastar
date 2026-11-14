@@ -22,6 +22,7 @@
 #include "core/sim_internal.hh"
 #include <seastar/core/reactor.hh>
 #include <seastar/core/smp.hh>
+#include <seastar/util/backtrace.hh>
 #include <seastar/util/log.hh>
 
 #include <algorithm>
@@ -106,6 +107,15 @@ constexpr size_t stream_count = size_t(stream::count_);
 const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"};
 static_assert(std::size(stream_names) == stream_count);
 
+// Counts the decisions logged in the whole simulation (see --sim-decision-log).
+uint64_t next_log_seq() noexcept;
+
+// Debugging divergences: SEASTAR_SIM_BACKTRACE_AT=<from>[-<to>] logs a
+// backtrace at the decisions with these numbers in the whole simulation
+// (the third field of the --sim-decision-log records).
+uint64_t backtrace_from = UINT64_MAX;
+uint64_t backtrace_to = 0;
+
 class shard_source {
     std::vector<generator> _gens;
     std::array<uint64_t, stream_count> _drawn{};
@@ -158,9 +168,19 @@ public:
             }
         }
         if (_log) {
+            // Record: stream (u8), value (u64), then the decision's place in
+            // the whole simulation (u64) and the virtual time (i64), which
+            // order the logs of all shards and nodes into one sequence.
             uint8_t st = uint8_t(s);
+            uint64_t seq = next_log_seq();
+            int64_t now = virtual_now();
+            if (seq >= backtrace_from && seq <= backtrace_to) [[unlikely]] {
+                sim_logger.warn("decision {} ({} {}): {}", seq, stream_names[st], v, current_backtrace());
+            }
             std::fwrite(&st, 1, 1, _log);
             std::fwrite(&v, 8, 1, _log);
+            std::fwrite(&seq, 8, 1, _log);
+            std::fwrite(&now, 8, 1, _log);
         }
         ++_summary.decisions;
         uint64_t h = _summary.hash ^ (v + (uint64_t(s) << 1));
@@ -368,6 +388,11 @@ void configure(config cfg) {
     global_config = std::move(cfg);
     if (auto e = std::getenv("SEASTAR_SIM_ENDS_CLUSTER"); e && *e && std::string_view(e) != "0") {
         global_config.ends_cluster = true;
+    }
+    if (auto e = std::getenv("SEASTAR_SIM_BACKTRACE_AT"); e && *e) {
+        char* end;
+        backtrace_from = std::strtoull(e, &end, 10);
+        backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : backtrace_from;
     }
     internal::current_mode = global_config.mode;
     if (active()) {
@@ -587,6 +612,8 @@ struct cluster_state {
     // Set when a node started with --sim-ends-cluster exited: every other
     // node exits at its next turn.
     int32_t stopping = 0;
+    // Decisions logged so far by all nodes (see --sim-decision-log).
+    std::atomic<uint64_t> log_seq{0};
 };
 
 }
@@ -700,6 +727,14 @@ int64_t read_virtual_time() noexcept {
 
 int64_t virtual_now() noexcept {
     return state().virtual_ns.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+uint64_t next_log_seq() noexcept {
+    return state().log_seq.fetch_add(1, std::memory_order_relaxed);
+}
+
 }
 
 void (*internal::on_node_crash)(unsigned node) noexcept = nullptr;
@@ -1338,6 +1373,11 @@ void pacer::resume(unsigned shard) noexcept {
     if (st.turn.load(std::memory_order_relaxed) == -1) {
         // The first slot woken from outside takes the turn; which one that
         // is depends on real timing, so the run stops being reproducible.
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            sim_logger.warn("pacer: every shard waited for an event from outside the simulation, and shard {} got"
+                    " one first; the run is not reproducible", shard);
+        }
         st.turn.store(int32_t(slot) + 1, std::memory_order_relaxed);
         notify(st);
         return;
@@ -1346,6 +1386,13 @@ void pacer::resume(unsigned shard) noexcept {
 }
 
 void pacer::wake(unsigned shard) noexcept {
+    if (!local_engine) {
+        // A thread outside the simulation wakes a shard at a real time.
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            sim_logger.warn("pacer: a thread outside the simulation woke shard {}; the run is not reproducible", shard);
+        }
+    }
     wake_slot(my_slot(shard), pacer::no_deadline);
 }
 
