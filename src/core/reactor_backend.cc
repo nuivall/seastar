@@ -1319,7 +1319,18 @@ static ssize_t execute_storage_request(const internal::io_request& req) {
         seastar_logger.error("Invalid storage operation for the sim backend: {}", req.opname());
         std::abort();
     }
-    return r == -1 ? -errno : r;
+    if (r == -1) {
+        return -errno;
+    }
+    switch (req.opcode()) {
+    case op::write:
+    case op::writev:
+        sim::internal::stamp_virtual_mtime(req.fd());
+        break;
+    default:
+        break;
+    }
+    return r;
 }
 
 bool reactor_backend_sim::kernel_submit_work() {

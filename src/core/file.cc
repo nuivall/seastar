@@ -69,6 +69,7 @@
 #include <seastar/coroutine/as_future.hh>
 #include <seastar/coroutine/exception.hh>
 #include "core/file-impl.hh"
+#include "core/sim_internal.hh"
 #include "core/syscall_result.hh"
 #include "core/thread_pool.hh"
 
@@ -304,7 +305,11 @@ future<>
 posix_file_impl::truncate(uint64_t length) noexcept {
     auto sr = co_await engine()._thread_pool->submit<syscall_result<int>>(
             internal::thread_pool_submit_reason::file_operation, [this, length] {
-        return wrap_syscall<int>(::ftruncate(_fd, length));
+        auto r = ::ftruncate(_fd, length);
+        if (r != -1) {
+            sim::internal::stamp_virtual_mtime(_fd);
+        }
+        return wrap_syscall<int>(r);
     });
     if (sr.failed()) {
         co_await coroutine::return_exception_ptr(sr.make_system_error_ptr());
@@ -380,6 +385,9 @@ posix_file_impl::allocate(uint64_t position, uint64_t length) noexcept {
     auto sr = co_await engine()._thread_pool->submit<syscall_result<int>>(
             internal::thread_pool_submit_reason::file_operation, [this, position, length] () mutable {
         auto ret = ::fallocate(_fd, FALLOC_FL_ZERO_RANGE|FALLOC_FL_KEEP_SIZE, position, length);
+        if (ret != -1) {
+            sim::internal::stamp_virtual_mtime(_fd);
+        }
         if (ret == -1 && errno == EOPNOTSUPP) {
             ret = 0;
             supported = false; // Racy, but harmless.  At most we issue an extra call or two.
@@ -886,6 +894,7 @@ int append_challenged_posix_file_impl::truncate_sync(uint64_t length) noexcept {
     int r = ::ftruncate(_fd, length);
     if (r != -1) {
         _committed_size = length;
+        sim::internal::stamp_virtual_mtime(_fd);
     }
     return r;
 }

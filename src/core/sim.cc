@@ -50,6 +50,7 @@
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sys/time.h>
@@ -142,7 +143,9 @@ public:
             }
         }
         if (!global_config.decision_log.empty()) {
-            auto name = global_config.decision_log + "." + std::to_string(shard);
+            // A restarted node (see maybe_crash()) logs to new files.
+            auto name = global_config.decision_log + "." + std::to_string(shard)
+                    + (incarnation ? "." + std::to_string(incarnation) : "");
             _log = std::fopen(name.c_str(), "wb");
             if (!_log) {
                 sim_logger.error("cannot open decision log {} for writing", name);
@@ -775,6 +778,19 @@ void internal::account_task() noexcept {
     state().virtual_ns.fetch_add(global_config.task_cost.count(), std::memory_order_relaxed);
 }
 
+void internal::stamp_virtual_mtime(int fd) noexcept {
+    if (!deterministic()) {
+        return;
+    }
+    auto ns = global_config.start_time_ns + (virtual_now() - virtual_epoch);
+    struct timespec ts[2];
+    ts[0].tv_sec = 0;
+    ts[0].tv_nsec = UTIME_OMIT;
+    ts[1].tv_sec = ns / 1'000'000'000;
+    ts[1].tv_nsec = ns % 1'000'000'000;
+    ::futimens(fd, ts);
+}
+
 void internal::advance_virtual_time(int64_t t) noexcept {
     auto& vns = state().virtual_ns;
     int64_t cur = vns.load(std::memory_order_relaxed);
@@ -968,6 +984,39 @@ uint32_t arc4random() {
     uint32_t v;
     arc4random_buf(&v, sizeof(v));
     return v;
+}
+
+// The space on the file system is shared with the rest of the machine and
+// changes all the time; programs act on it (disk space monitors, load
+// balancing by free space).  In deterministic mode every file system has
+// 1 TiB, half of it free.
+static void virtualize_statvfs(struct statvfs* st) noexcept {
+    constexpr uint64_t total = uint64_t(1) << 40;
+    auto bsize = st->f_frsize ? st->f_frsize : 4096;
+    st->f_blocks = total / bsize;
+    st->f_bfree = st->f_bavail = total / 2 / bsize;
+    st->f_files = uint64_t(1) << 26;
+    st->f_ffree = st->f_favail = uint64_t(1) << 25;
+}
+
+[[gnu::visibility("default")]]
+int statvfs(const char* path, struct statvfs* st) {
+    static auto fn = real_fn<int (*)(const char*, struct statvfs*)>("statvfs");
+    int r = fn(path, st);
+    if (r == 0 && entropy_virtualized()) [[unlikely]] {
+        virtualize_statvfs(st);
+    }
+    return r;
+}
+
+[[gnu::visibility("default")]]
+int fstatvfs(int fd, struct statvfs* st) {
+    static auto fn = real_fn<int (*)(int, struct statvfs*)>("fstatvfs");
+    int r = fn(fd, st);
+    if (r == 0 && entropy_virtualized()) [[unlikely]] {
+        virtualize_statvfs(st);
+    }
+    return r;
 }
 
 [[gnu::visibility("default")]]

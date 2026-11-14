@@ -1943,6 +1943,9 @@ reactor::open_file_dma(std::string_view nameref, open_flags flags, file_open_opt
         if (fd == -1) {
             return wrap_syscall(fd, st);
         }
+        if (open_flags & (O_CREAT | O_TRUNC)) {
+            sim::internal::stamp_virtual_mtime(fd);
+        }
         auto close_fd = defer([fd] () noexcept { ::close(fd); });
         int o_direct_flag = _cfg.kernel_page_cache ? 0 : O_DIRECT;
         int r = ::fcntl(fd, F_SETFL, open_flags | o_direct_flag);

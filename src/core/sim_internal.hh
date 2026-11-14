@@ -48,7 +48,8 @@ struct config {
     double fault_probability = 0;
     /// Upper bound of the delay added to an armed timer.
     std::chrono::microseconds max_timer_jitter{20000};
-    /// If not empty, every decision is logged to <decision_log>.<shard>, as
+    /// If not empty, every decision is logged to <decision_log>.<shard>
+    /// (.<incarnation> after restarts in a simulated cluster), as
     /// (stream: u8, value: u64, number in the whole simulation: u64,
     /// virtual time: i64, the shard's free memory: u64) records; for
     /// debugging and fuzzers.
@@ -152,6 +153,12 @@ namespace internal {
 
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
+
+/// Deterministic mode: sets the file's modification time to the virtual
+/// wall-clock time.  The kernel stamps writes with the real time, and
+/// programs read it back (e.g. as the age of a file after a restart), so
+/// every change of a file's contents or size by seastar calls this.
+void stamp_virtual_mtime(int fd) noexcept;
 
 /// Deterministic mode: charges config::task_cost of virtual time for a task
 /// that ran.
