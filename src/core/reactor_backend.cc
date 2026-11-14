@@ -1340,7 +1340,12 @@ static ssize_t execute_storage_request(const internal::io_request& req) {
 bool reactor_backend_sim::kernel_submit_work() {
     bool did_work = false;
     _r._io_sink.drain([this] (const internal::io_request& req, io_completion* desc) -> bool {
-        auto res = execute_storage_request(req);
+        using op = internal::io_request::operation;
+        auto opcode = req.opcode();
+        bool write = opcode == op::write || opcode == op::writev || opcode == op::fdatasync;
+        // A failed request is not executed.
+        auto err = sim::storage_fault(write);
+        auto res = err ? ssize_t(-err) : execute_storage_request(req);
         auto due = sim::virtual_now() + sim::io_latency().count();
         _completions.push_back({due, _seq++, desc, res});
         std::push_heap(_completions.begin(), _completions.end(), std::greater<>());

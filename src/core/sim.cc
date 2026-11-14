@@ -422,6 +422,9 @@ void configure(config cfg) {
         backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : backtrace_from;
     }
     internal::current_mode = global_config.mode;
+    if (deterministic()) {
+        global_config.start_time_ns += internal::clock_skew_ns();
+    }
     if (active()) {
         map_cluster_state();
         // exit() does not reach the _exit() above (libc calls the system
@@ -1287,6 +1290,13 @@ struct nemesis_config {
     // defaulting to fault_probability.
     std::map<std::string, double, std::less<>> points;
     double point_probability = 0.01;
+    // Chance that a storage I/O fails with EIO, and that a write fails with
+    // ENOSPC (on the target nodes).
+    double disk_error = 0;
+    double disk_full = 0;
+    // Each node's wall clock is off by up to this much (decided from the
+    // seed and the node), in either direction.
+    int64_t clock_skew_ns = 0;
 };
 
 nemesis_config& nemesis() noexcept {
@@ -1314,6 +1324,12 @@ nemesis_config& nemesis() noexcept {
                         c.points[item.substr(0, colon)] = colon == std::string::npos ? -1 : std::strtod(item.c_str() + colon + 1, nullptr);
                     }
                 }
+            } else if (k == "clock_skew_ms") {
+                c.clock_skew_ns = int64_t(v * 1e6);
+            } else if (k == "disk_error") {
+                c.disk_error = v;
+            } else if (k == "disk_full") {
+                c.disk_full = v;
             } else if (k == "fault_probability") {
                 c.point_probability = v;
             } else if (k == "interval_ms") {
@@ -1783,12 +1799,47 @@ bool fault(std::string_view name) noexcept {
     return fire;
 }
 
+int storage_fault(bool write) noexcept {
+    auto& plan = internal::nemesis();
+    if (!deterministic() || (plan.disk_error <= 0 && plan.disk_full <= 0)
+            || (plan.targets && global_config.node >= plan.targets)
+            || virtual_now() < virtual_epoch + plan.start_ns) {
+        return 0;
+    }
+    if (write && plan.disk_full > 0 && chance(stream::fault, plan.disk_full)) {
+        sim_logger.info("nemesis: disk full, a write fails with ENOSPC");
+        return ENOSPC;
+    }
+    if (plan.disk_error > 0 && chance(stream::fault, plan.disk_error)) {
+        sim_logger.info("nemesis: disk error, a {} fails with EIO", write ? "write" : "read");
+        return EIO;
+    }
+    return 0;
+}
+
 std::vector<std::string> fault_points() {
     std::vector<std::string> names;
     for (auto& [name, p] : internal::nemesis().points) {
         names.push_back(name);
     }
     return names;
+}
+
+}
+
+namespace seastar::sim::internal {
+
+int64_t clock_skew_ns() noexcept {
+    auto max = nemesis().clock_skew_ns;
+    if (max <= 0) {
+        return 0;
+    }
+    // From the seed and the node, so every incarnation of a node has the
+    // same skew, and no decision is taken.
+    uint64_t x = global_config.seed ^ (uint64_t(global_config.node + 1) * 0x9e3779b97f4a7c15ull);
+    auto skew = int64_t(splitmix64(x) % uint64_t(2 * max + 1)) - max;
+    sim_logger.info("nemesis: the wall clock of node {} is off by {}us", global_config.node, skew / 1000);
+    return skew;
 }
 
 }

@@ -156,7 +156,15 @@ void finish_shard() noexcept;
 /// Deterministic mode: virtual storage I/O latency of the next request.
 std::chrono::nanoseconds io_latency() noexcept;
 
+/// Deterministic mode: whether the fault plan fails the next storage I/O
+/// (disk_error, disk_full): the errno to fail it with, or 0.
+int storage_fault(bool write) noexcept;
+
 namespace internal {
+
+/// Deterministic mode: this node's wall clock offset, per the fault plan
+/// (clock_skew_ms).
+int64_t clock_skew_ns() noexcept;
 
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
