@@ -95,6 +95,11 @@ struct config {
     /// listeners on it match and connections from it come from.  Default:
     /// 127.0.0.<node + 1>.
     std::string address;
+    /// When this node exits, the other nodes of the cluster stop too, each
+    /// at its next turn (see pacer::stop()).  Set by configure() from the
+    /// SEASTAR_SIM_ENDS_CLUSTER environment variable, which the conductor
+    /// gives the node whose end is the end of the run.
+    bool ends_cluster = false;
 };
 
 /// Configures the decision source; must be called before reactors start.

@@ -30,11 +30,13 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include <dlfcn.h>
@@ -173,9 +175,18 @@ public:
 
 thread_local std::unique_ptr<shard_source> local_source;
 
+// The sources of this process's shards, for a node that exits at once
+// (crash_or_stop()) while its other shards are parked.
+constexpr unsigned max_local_shards = 256;
+std::array<std::atomic<shard_source*>, max_local_shards> process_sources{};
+
 shard_source& local() noexcept {
     if (!local_source) [[unlikely]] {
-        local_source = std::make_unique<shard_source>(local_engine ? this_shard_id() : 0);
+        auto shard = local_engine ? this_shard_id() : 0;
+        local_source = std::make_unique<shard_source>(shard);
+        if (local_engine && shard < max_local_shards) {
+            process_sources[shard].store(local_source.get(), std::memory_order_release);
+        }
     }
     return *local_source;
 }
@@ -355,6 +366,9 @@ config load_repro(const std::string& path) {
 
 void configure(config cfg) {
     global_config = std::move(cfg);
+    if (auto e = std::getenv("SEASTAR_SIM_ENDS_CLUSTER"); e && *e && std::string_view(e) != "0") {
+        global_config.ends_cluster = true;
+    }
     internal::current_mode = global_config.mode;
     if (active()) {
         map_cluster_state();
@@ -476,16 +490,27 @@ summary local_summary() noexcept {
     return local_source->get_summary();
 }
 
+// Checks a shard's final summary against the repro file being replayed,
+// and records it in the one being written.
+void check_and_record(unsigned shard, const summary& s) noexcept;
+
 void finish_shard() noexcept {
     if (!active()) {
         return;
     }
     auto s = local_source ? local_source->get_summary() : summary{};
     unsigned shard = this_shard_id();
-    sim_logger.info("shard summary: decisions={} hash={:016x}", s.decisions, s.hash);
     if (local_source) {
         local_source->finish();
     }
+    if (shard < max_local_shards) {
+        process_sources[shard].store(nullptr, std::memory_order_release);
+    }
+    check_and_record(shard, s);
+}
+
+void check_and_record(unsigned shard, const summary& s) noexcept {
+    sim_logger.info("shard summary: decisions={} hash={:016x}", s.decisions, s.hash);
     for (auto& e : global_config.expectations) {
         if (e.shard == shard && (e.decisions != s.decisions || e.hash != s.hash)) {
             sim_logger.error("shard {}: the run did not reproduce: it ended with decisions={} hash={:016x},"
@@ -559,6 +584,9 @@ struct cluster_state {
     int32_t down = 0;
     int64_t restart_at = 0;
     uint32_t incarnation[256] = {};
+    // Set when a node started with --sim-ends-cluster exited: every other
+    // node exits at its next turn.
+    int32_t stopping = 0;
 };
 
 }
@@ -1166,12 +1194,17 @@ void wait_turn(cluster_state& st, unsigned slot) noexcept {
 }
 
 // Called with the state locked by a slot that just got the turn: if the
-// nemesis decided to crash this node, crash it now, as abruptly as kill -9.
+// nemesis decided to crash this node, crash it now, as abruptly as kill -9;
+// if the cluster is stopping, exit the same way, but for good.  Either way
+// the shards' summaries at this point -- where the other shards of the
+// node are parked -- are checked and recorded, so replays of a crashed
+// incarnation or a stopped node are verified too.
 void maybe_crash(cluster_state& st) noexcept {
-    if (st.crash_pending != int32_t(global_config.node) + 1) {
+    auto node = global_config.node;
+    bool crash = st.crash_pending == int32_t(node) + 1;
+    if (!crash && (!st.stopping || global_config.ends_cluster)) {
         return;
     }
-    auto node = global_config.node;
     auto shards = this_smp_shard_count();
     for (unsigned sh = 0; sh < shards; ++sh) {
         auto& sl = st.slots[node * shards + sh];
@@ -1179,18 +1212,27 @@ void maybe_crash(cluster_state& st) noexcept {
         sl.parked = -1;
         sl.woken = 0;
     }
-    st.started -= shards;
-    st.crash_pending = 0;
-    st.down = int32_t(node) + 1;
-    ++st.incarnation[node];
-    sim_logger.info("nemesis: node {} crashes", node);
-    if (on_node_crash) {
-        on_node_crash(node);
+    if (crash) {
+        st.started -= shards;
+        st.crash_pending = 0;
+        st.down = int32_t(node) + 1;
+        ++st.incarnation[node];
+        sim_logger.info("nemesis: node {} crashes", node);
+        if (on_node_crash) {
+            on_node_crash(node);
+        }
+    } else {
+        sim_logger.info("node {} stops with the cluster", node);
     }
+    for (unsigned sh = 0; sh < shards && sh < max_local_shards; ++sh) {
+        auto src = process_sources[sh].load(std::memory_order_acquire);
+        check_and_record(sh, src ? src->get_summary() : summary{});
+    }
+    std::fflush(nullptr);
     wake_all(st);
     pick_next(st);
     unlock(st);
-    ::_exit(77);
+    ::_exit(crash ? 77 : 0);
 }
 
 void startup_sequencer::init(unsigned shards) noexcept {
@@ -1332,6 +1374,11 @@ void pacer::stop(unsigned shard) noexcept {
     locked g(st);
     st.slots[slot].running = 0;
     st.slots[slot].parked = -1;
+    if (global_config.ends_cluster && !st.stopping) {
+        sim_logger.info("node {} ends the cluster run", global_config.node);
+        st.stopping = 1;
+        wake_all(st);
+    }
     if (st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1) {
         pick_next(st);
     }
