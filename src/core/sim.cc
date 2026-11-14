@@ -20,6 +20,7 @@
  */
 
 #include "core/sim_internal.hh"
+#include <seastar/core/memory.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/util/backtrace.hh>
@@ -31,7 +32,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -170,7 +173,9 @@ public:
         if (_log) {
             // Record: stream (u8), value (u64), then the decision's place in
             // the whole simulation (u64) and the virtual time (i64), which
-            // order the logs of all shards and nodes into one sequence.
+            // order the logs of all shards and nodes into one sequence, and
+            // the shard's free memory (u64), which shows where the
+            // allocations of two runs start to differ.
             uint8_t st = uint8_t(s);
             uint64_t seq = next_log_seq();
             int64_t now = virtual_now();
@@ -181,6 +186,8 @@ public:
             std::fwrite(&v, 8, 1, _log);
             std::fwrite(&seq, 8, 1, _log);
             std::fwrite(&now, 8, 1, _log);
+            uint64_t free_mem = local_engine ? memory::free_memory() : 0;
+            std::fwrite(&free_mem, 8, 1, _log);
         }
         ++_summary.decisions;
         uint64_t h = _summary.hash ^ (v + (uint64_t(s) << 1));
@@ -378,8 +385,13 @@ config load_repro(const std::string& path) {
             throw bad();
         }
     }
-    if (!have_build || !have_seed) {
-        throw std::invalid_argument(fmt::format("{}: missing build-id or seed", path));
+    if (!have_seed) {
+        throw std::invalid_argument(fmt::format("{}: missing seed", path));
+    }
+    if (!have_build && !cfg.expectations.empty()) {
+        // Without a build-id, the file only starts a run (a launcher wrote
+        // it); expectations need the build they were recorded on.
+        throw std::invalid_argument(fmt::format("{}: has expectations but no build-id", path));
     }
     return cfg;
 }
@@ -871,6 +883,106 @@ time_t time(time_t* t) {
         *t = ts.tv_sec;
     }
     return ts.tv_sec;
+}
+
+}
+
+// Entropy from the operating system (getrandom(), getentropy(),
+// arc4random()) is the other input that differs from run to run: libraries
+// seed their own generators with it (c-ares, for one, sizes the nodes of
+// its skip lists from it, so even the allocations differ).  In
+// deterministic mode -- and with SEASTAR_SIM_CLOCK, from the start -- it
+// comes from the seed: on reactor threads from the "user" stream, on other
+// threads (and before the configuration) from a generator of its own,
+// whose output still depends on which thread asks first.
+
+namespace {
+
+void fill_entropy(void* buf, size_t len) noexcept {
+    static std::atomic<uint64_t> counter{0};
+    auto p = static_cast<unsigned char*>(buf);
+    while (len) {
+        uint64_t v;
+        if (seastar::sim::deterministic() && seastar::local_engine) {
+            v = seastar::sim::next(seastar::sim::stream::user);
+        } else {
+            uint64_t x = counter.fetch_add(0x9e3779b97f4a7c15ULL, std::memory_order_relaxed);
+            v = seastar::sim::splitmix64(x);
+        }
+        auto n = std::min(len, sizeof(v));
+        std::memcpy(p, &v, n);
+        p += n;
+        len -= n;
+    }
+}
+
+bool entropy_virtualized() noexcept {
+    return seastar::sim::deterministic() || virtual_from_start();
+}
+
+template <typename Fn>
+Fn real_fn(const char* name) noexcept {
+    return reinterpret_cast<Fn>(dlsym(RTLD_NEXT, name));
+}
+
+}
+
+extern "C" {
+
+[[gnu::visibility("default")]]
+ssize_t getrandom(void* buf, size_t len, unsigned flags) {
+    if (entropy_virtualized()) [[unlikely]] {
+        fill_entropy(buf, len);
+        return ssize_t(len);
+    }
+    static auto fn = real_fn<ssize_t (*)(void*, size_t, unsigned)>("getrandom");
+    return fn(buf, len, flags);
+}
+
+[[gnu::visibility("default")]]
+int getentropy(void* buf, size_t len) {
+    if (entropy_virtualized()) [[unlikely]] {
+        if (len > 256) {
+            errno = EIO;
+            return -1;
+        }
+        fill_entropy(buf, len);
+        return 0;
+    }
+    static auto fn = real_fn<int (*)(void*, size_t)>("getentropy");
+    return fn(buf, len);
+}
+
+[[gnu::visibility("default")]]
+void arc4random_buf(void* buf, size_t len) {
+    if (entropy_virtualized()) [[unlikely]] {
+        fill_entropy(buf, len);
+        return;
+    }
+    static auto fn = real_fn<void (*)(void*, size_t)>("arc4random_buf");
+    fn(buf, len);
+}
+
+[[gnu::visibility("default")]]
+uint32_t arc4random() {
+    uint32_t v;
+    arc4random_buf(&v, sizeof(v));
+    return v;
+}
+
+[[gnu::visibility("default")]]
+uint32_t arc4random_uniform(uint32_t upper) {
+    if (upper < 2) {
+        return 0;
+    }
+    // Rejection sampling, as libc does, to stay unbiased.
+    uint32_t min = -upper % upper;
+    while (true) {
+        auto v = arc4random();
+        if (v >= min) {
+            return v % upper;
+        }
+    }
 }
 
 }

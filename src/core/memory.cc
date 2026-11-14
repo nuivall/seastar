@@ -116,6 +116,11 @@
 #include <seastar/core/posix.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/util/backtrace.hh>
+#include <seastar/core/sim.hh>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #ifdef SEASTAR_DEBUG
@@ -1117,6 +1122,17 @@ void cpu_pages::free_cross_cpu(unsigned cpu_id, void* ptr) {
         // should only happen for boost unit-tests.
         return;
     }
+    if (sim::deterministic() && !is_reactor_thread) [[unlikely]] {
+        // The shard takes the memory back when it next drains the list,
+        // which depends on when this thread got here: free_memory(), and
+        // what depends on it, stops being reproducible.  Say so, once.
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            auto bt = fmt::format("{}", current_backtrace());
+            std::fprintf(stderr, "sim: a thread outside the simulation freed shard %u memory; the run is not"
+                    " reproducible: %s\n", cpu_id, bt.c_str());
+        }
+    }
     auto p = reinterpret_cast<cross_cpu_free_item*>(ptr);
     auto& list = all_cpus[cpu_id]->xcpu_freelist;
     auto old = list.load(std::memory_order_relaxed);
@@ -1785,6 +1801,63 @@ void *allocate_slowpath(size_t size) {
     return finish_allocation(ptr, size);
 }
 
+// Debugging nondeterminism (see seastar/src/core/sim.cc): with
+// SEASTAR_SIM_ALLOC_LOG=<prefix>, each reactor thread writes the sizes of
+// its first SEASTAR_SIM_ALLOC_LOG_LIMIT (default 4M) allocations to
+// <prefix>.<tid rank>, as u32s; SEASTAR_SIM_ALLOC_BACKTRACE_AT=<n> prints
+// a backtrace of allocation n to stderr.  Diffing the logs of two runs
+// finds the first allocation whose size depends on something outside the
+// seed.
+namespace sim_alloc_log {
+
+struct settings {
+    const char* prefix = std::getenv("SEASTAR_SIM_ALLOC_LOG");
+    uint64_t limit = std::getenv("SEASTAR_SIM_ALLOC_LOG_LIMIT") ? std::strtoull(std::getenv("SEASTAR_SIM_ALLOC_LOG_LIMIT"), nullptr, 10) : 4u << 20;
+    uint64_t backtrace_at = std::getenv("SEASTAR_SIM_ALLOC_BACKTRACE_AT") ? std::strtoull(std::getenv("SEASTAR_SIM_ALLOC_BACKTRACE_AT"), nullptr, 10) : UINT64_MAX;
+};
+settings& get() {
+    static settings s;
+    return s;
+}
+bool enabled = get().prefix != nullptr;
+std::atomic<unsigned> threads{0};
+thread_local int fd = -1;
+thread_local uint32_t buf[4096];
+thread_local unsigned nbuf = 0;
+thread_local uint64_t count = 0;
+
+[[gnu::noinline]] void record(size_t size) noexcept {
+    if (!is_reactor_thread || count >= get().limit) {
+        return;
+    }
+    if (fd < 0) {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s.%u", get().prefix, threads.fetch_add(1));
+        fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    }
+    if (count == get().backtrace_at) {
+        char line[4096];
+        int len = std::snprintf(line, sizeof(line), "sim alloc %lu size %zu:", count, size);
+        seastar::backtrace([&] (frame f) {
+            if (len < int(sizeof(line)) - 32) {
+                len += std::snprintf(line + len, sizeof(line) - len, " %s+0x%lx", f.so && !f.so->name.empty() ? f.so->name.c_str() : "", f.addr);
+            }
+        });
+        line[std::min<int>(len, sizeof(line) - 2)] = '\n';
+        (void)!::write(2, line, std::min<int>(len + 1, sizeof(line) - 1));
+    }
+    buf[nbuf++] = uint32_t(size);
+    ++count;
+    if (nbuf == std::size(buf) || count == get().limit) {
+        if (fd >= 0) {
+            (void)!::write(fd, buf, nbuf * sizeof(uint32_t));
+        }
+        nbuf = 0;
+    }
+}
+
+}
+
 /// The main entry point for allocation.
 ///
 /// The idea is that function is inlined into malloc and all the variations of new
@@ -1793,6 +1866,9 @@ void *allocate_slowpath(size_t size) {
 /// fallback, which is not inlined.
 [[gnu::always_inline]]
 inline void* allocate(size_t size) {
+    if (__builtin_expect(sim_alloc_log::enabled, false)) {
+        sim_alloc_log::record(size);
+    }
     size = std::max(size, sizeof(free_object));
     if (__builtin_expect(!cpu_mem.maybe_sample(size) && size <= max_small_allocation, true)) {
         // Note we don't check is_reactor_thread here: a thread which doesn't

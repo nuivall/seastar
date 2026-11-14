@@ -49,7 +49,9 @@ struct config {
     /// Upper bound of the delay added to an armed timer.
     std::chrono::microseconds max_timer_jitter{20000};
     /// If not empty, every decision is logged to <decision_log>.<shard>, as
-    /// (stream: uint8, value: uint64) records; for debugging and fuzzers.
+    /// (stream: u8, value: u64, number in the whole simulation: u64,
+    /// virtual time: i64, the shard's free memory: u64) records; for
+    /// debugging and fuzzers.
     std::string decision_log;
     /// If not empty, a repro file of the run is written here on exit.
     std::string repro_out;

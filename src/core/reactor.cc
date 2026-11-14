@@ -4536,7 +4536,22 @@ unsigned smp::adjust_max_networking_aio_io_control_blocks(unsigned network_iocbs
 }
 
 static void configure_sim(const reactor_options& opts) {
+    // Launchers of simulated clusters (scripts/determinism/conductor.py)
+    // pass the repro files in the environment, so that a run and its replay
+    // have the same command line: the application keeps and logs it, and a
+    // different length would change its allocations.
+    std::optional<std::string> repro, repro_out;
     if (opts.sim_repro) {
+        repro = opts.sim_repro.get_value();
+    } else if (auto e = std::getenv("SEASTAR_SIM_REPRO"); e && *e) {
+        repro = e;
+    }
+    if (opts.sim_repro_out) {
+        repro_out = opts.sim_repro_out.get_value();
+    } else if (auto e = std::getenv("SEASTAR_SIM_REPRO_OUT"); e && *e) {
+        repro_out = e;
+    }
+    if (repro) {
 #ifndef SEASTAR_SIM_CLOCK
         throw std::invalid_argument("--sim-repro needs seastar built with Seastar_SIM_CLOCK=ON");
 #endif
@@ -4545,12 +4560,12 @@ static void configure_sim(const reactor_options& opts) {
             throw std::invalid_argument("--sim-repro takes the seed and parameters from the repro file;"
                     " remove --sim-seed, --sim-chaos, --sim-fault-probability and --sim-max-timer-jitter-us");
         }
-        auto cfg = sim::load_repro(opts.sim_repro.get_value());
+        auto cfg = sim::load_repro(*repro);
         if (opts.sim_cluster) {
             cfg.cluster = opts.sim_cluster.get_value();
         }
-        if (opts.sim_repro_out) {
-            cfg.repro_out = opts.sim_repro_out.get_value();
+        if (repro_out) {
+            cfg.repro_out = *repro_out;
         }
         if (opts.sim_decision_log) {
             cfg.decision_log = opts.sim_decision_log.get_value();
@@ -4575,8 +4590,8 @@ static void configure_sim(const reactor_options& opts) {
     cfg.chaos = opts.sim_chaos.get_value();
     cfg.fault_probability = opts.sim_fault_probability.get_value();
     cfg.max_timer_jitter = std::chrono::microseconds(opts.sim_max_timer_jitter_us.get_value());
-    if (opts.sim_repro_out) {
-        cfg.repro_out = opts.sim_repro_out.get_value();
+    if (repro_out) {
+        cfg.repro_out = *repro_out;
     }
     if (opts.sim_decision_log) {
         cfg.decision_log = opts.sim_decision_log.get_value();
@@ -4600,6 +4615,12 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
     // Install the crypto provider before anything else, so it is
     // available to all reactors from the moment they start.
     internal::crypto::set_provider(reactor_opts.crypto_provider.get_selected_candidate()());
+
+    // Before the seastar allocator takes over this thread: what the sim
+    // configuration allocates -- which differs between a run and its
+    // replay, e.g. the expectations of a repro file -- must not change the
+    // allocations of the run.
+    configure_sim(reactor_opts);
 
     bool use_transparent_hugepages = !reactor_opts.overprovisioned;
 
@@ -4850,7 +4871,6 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         }
     }
 
-    configure_sim(reactor_opts);
     if (sim::deterministic()) {
         // Never spin waiting for work: going idle is what advances virtual
         // time.
