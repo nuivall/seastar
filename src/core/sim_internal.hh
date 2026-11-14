@@ -80,6 +80,13 @@ struct config {
     /// that a shard busy-looping without reading the clock (e.g. retrying
     /// an operation that fails at once) still moves time forward.
     std::chrono::nanoseconds task_cost{1000};
+    /// Deterministic mode: virtual CPU time charged per preemption check
+    /// (need_preempt()) and per exception thrown, so that a loop that runs
+    /// inside one task -- e.g. one retrying an operation that fails at once
+    /// with an exception -- costs time as it would on a real CPU, and the
+    /// timers that end it come due.
+    std::chrono::nanoseconds preempt_check_cost{10};
+    std::chrono::nanoseconds throw_cost{2000};
     /// Deterministic mode: virtual wall-clock time when the run starts,
     /// in nanoseconds since the Unix epoch.
     int64_t start_time_ns = int64_t(1767225600) * 1000000000; // 2026-01-01
@@ -159,6 +166,10 @@ void advance_virtual_time(int64_t t) noexcept;
 /// programs read it back (e.g. as the age of a file after a restart), so
 /// every change of a file's contents or size by seastar calls this.
 void stamp_virtual_mtime(int fd) noexcept;
+
+/// Deterministic mode: charges config::throw_cost of virtual time for an
+/// exception thrown.
+void account_throw() noexcept;
 
 /// Deterministic mode: charges config::task_cost of virtual time for a task
 /// that ran.

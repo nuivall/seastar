@@ -293,6 +293,8 @@ void write_repro_header() {
     std::fprintf(f, "max-io-latency-us %ld\n", long(global_config.max_io_latency.count()));
     std::fprintf(f, "clock-read-cost-ns %ld\n", long(global_config.clock_read_cost.count()));
     std::fprintf(f, "task-cost-ns %ld\n", long(global_config.task_cost.count()));
+    std::fprintf(f, "preempt-check-cost-ns %ld\n", long(global_config.preempt_check_cost.count()));
+    std::fprintf(f, "throw-cost-ns %ld\n", long(global_config.throw_cost.count()));
     for (auto& o : global_config.overrides) {
         std::fprintf(f, "override %u %s %lu %016lx\n", o.shard, stream_names[size_t(o.s)], o.index, o.value);
     }
@@ -363,6 +365,14 @@ config load_repro(const std::string& path) {
             long v;
             ls >> v;
             cfg.task_cost = std::chrono::nanoseconds(v);
+        } else if (key == "preempt-check-cost-ns") {
+            long v;
+            ls >> v;
+            cfg.preempt_check_cost = std::chrono::nanoseconds(v);
+        } else if (key == "throw-cost-ns") {
+            long v;
+            ls >> v;
+            cfg.throw_cost = std::chrono::nanoseconds(v);
         } else if (key == "override") {
             config::decision_override o;
             std::string name, value;
@@ -787,6 +797,10 @@ void internal::account_task() noexcept {
     state().virtual_ns.fetch_add(global_config.task_cost.count(), std::memory_order_relaxed);
 }
 
+void internal::account_throw() noexcept {
+    state().virtual_ns.fetch_add(global_config.throw_cost.count(), std::memory_order_relaxed);
+}
+
 void internal::stamp_virtual_mtime(int fd) noexcept {
     if (!deterministic()) {
         return;
@@ -917,6 +931,17 @@ void release_node_on_exit() noexcept;
 }
 
 extern "C" {
+
+// Every exception thrown is allocated here: charge its virtual CPU time
+// (see config::throw_cost).
+[[gnu::visibility("default")]]
+void* __cxa_allocate_exception(size_t size) noexcept {
+    static auto fn = reinterpret_cast<void* (*)(size_t)>(dlsym(RTLD_NEXT, "__cxa_allocate_exception"));
+    if (seastar::sim::deterministic() && seastar::local_engine) [[unlikely]] {
+        seastar::sim::internal::account_throw();
+    }
+    return fn(size);
+}
 
 [[gnu::visibility("default")]]
 void _exit(int status) {
@@ -1710,7 +1735,14 @@ bool sim_preempt_expired() noexcept {
 void seastar::sim::internal::start_preempt_countdown() noexcept {
 #ifdef SEASTAR_SIM_PREEMPT
     if (deterministic()) {
-        seastar::internal::sim_preempt_countdown() = decide_preempt_countdown();
+        // Charge the checks made since the countdown started.
+        static thread_local int64_t started_at = 0;
+        auto& countdown = seastar::internal::sim_preempt_countdown();
+        auto checks = started_at - std::max<int64_t>(countdown, 0);
+        if (checks > 0 && local_engine) {
+            state().virtual_ns.fetch_add(checks * global_config.preempt_check_cost.count(), std::memory_order_relaxed);
+        }
+        countdown = started_at = decide_preempt_countdown();
     }
 #endif
 }
