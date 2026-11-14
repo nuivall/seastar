@@ -30,6 +30,8 @@
 
 #include <seastar/core/app-template.hh>
 #include <seastar/core/reactor.hh>
+#include <seastar/core/sim.hh>
+#include <seastar/core/sleep.hh>
 #include <seastar/core/alien.hh>
 #include <seastar/core/metrics_api.hh>
 #include <seastar/util/log.hh>
@@ -274,6 +276,13 @@ app_template::run_deprecated(int ac, char ** av, std::function<void ()>&& func) 
     // func is waited on via engine().run()
     (void)engine().when_started().then([this] {
         return seastar::metrics::configure(_opts.metrics_opts);
+    }).then([] {
+        // A node of a simulated cluster that starts later than the others,
+        // e.g. to join it during a workload: wait in virtual time.
+        if (auto delay = std::getenv("SEASTAR_SIM_START_DELAY_MS"); delay && sim::deterministic()) {
+            return seastar::sleep(std::chrono::milliseconds(std::strtoull(delay, nullptr, 10)));
+        }
+        return make_ready_future<>();
     }).then(
         std::move(func)
     ).then_wrapped([] (auto&& f) {
