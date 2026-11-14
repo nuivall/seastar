@@ -200,8 +200,11 @@ public:
         return v;
     }
 
-    const summary& get_summary() const noexcept {
-        return _summary;
+    summary get_summary() const noexcept {
+        auto s = _summary;
+        static_assert(stream_count <= std::tuple_size_v<decltype(s.drawn)>);
+        std::copy(_drawn.begin(), _drawn.end(), s.drawn.begin());
+        return s;
     }
 };
 
@@ -384,6 +387,9 @@ config load_repro(const std::string& path) {
             o.s = stream(it - std::begin(stream_names));
             o.value = std::stoull(value, nullptr, 16);
             cfg.overrides.push_back(o);
+        } else if (key == "drawn") {
+            // Information only (see check_and_record()).
+            continue;
         } else if (key == "expect") {
             config::expectation e;
             std::string hash;
@@ -575,6 +581,11 @@ void check_and_record(unsigned shard, const summary& s) noexcept {
         std::lock_guard g(mtx);
         if (auto f = std::fopen(global_config.repro_out.c_str(), "a")) {
             std::fprintf(f, "expect %u %lu %016lx\n", shard, s.decisions, s.hash);
+            for (size_t st = 0; st < stream_count; ++st) {
+                if (s.drawn[st]) {
+                    std::fprintf(f, "drawn %u %s %lu\n", shard, stream_names[st], s.drawn[st]);
+                }
+            }
             std::fclose(f);
         }
     }
@@ -1706,7 +1717,10 @@ void pacer::stop(unsigned shard) noexcept {
 // still has running slots, maybe the turn: the rest of the simulation
 // would wait for it forever.  Release them, as pacer::stop() would.  The
 // exit happens on the slot holding the turn, so at a decided point.
+void write_coverage() noexcept;
+
 void release_node_on_exit() noexcept {
+    write_coverage();
     if (!deterministic() || shared_state == &local_state) {
         return;
     }
@@ -1842,4 +1856,80 @@ int64_t clock_skew_ns() noexcept {
     return skew;
 }
 
+}
+
+// Edge coverage, for feedback-guided exploration (configure.py
+// --sim-coverage builds with -fsanitize-coverage=inline-8bit-counters):
+// the compiler gives every edge of the control flow graph a byte counter;
+// at exit the process writes, for each edge it took, its index and the
+// AFL bucket of its count (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+), as a
+// bit, to SEASTAR_SIM_COVERAGE_OUT.
+
+namespace {
+
+struct coverage_region {
+    uint8_t* start;
+    uint8_t* stop;
+};
+// Registered from static constructors, before any allocator is set up.
+std::array<coverage_region, 64> coverage_regions;
+unsigned coverage_region_count = 0;
+
+uint8_t coverage_bucket(uint8_t n) noexcept {
+    return n >= 128 ? 0x80 : n >= 32 ? 0x40 : n >= 16 ? 0x20 : n >= 8 ? 0x10 : n >= 4 ? 0x08 : n == 3 ? 0x04 : n == 2 ? 0x02 : 0x01;
+}
+
+}
+
+namespace seastar::sim::internal {
+
+void write_coverage() noexcept {
+    static std::atomic<bool> written{false};
+    auto path = ::getenv("SEASTAR_SIM_COVERAGE_OUT");
+    if (!path || !coverage_region_count || written.exchange(true)) {
+        return;
+    }
+    int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    // Records of [u32 edge index][u8 bucket bits], buffered on the stack:
+    // the process may be exiting from anywhere.
+    char buf[5 * 4096];
+    size_t used = 0;
+    uint32_t base = 0;
+    for (unsigned r = 0; r < coverage_region_count; ++r) {
+        auto& region = coverage_regions[r];
+        for (auto* c = region.start; c < region.stop; ++c) {
+            if (*c) {
+                uint32_t index = base + uint32_t(c - region.start);
+                std::memcpy(buf + used, &index, 4);
+                buf[used + 4] = char(coverage_bucket(*c));
+                used += 5;
+                if (used == sizeof(buf)) {
+                    std::ignore = ::write(fd, buf, used);
+                    used = 0;
+                }
+            }
+        }
+        base += uint32_t(region.stop - region.start);
+    }
+    std::ignore = ::write(fd, buf, used);
+    ::close(fd);
+}
+
+}
+
+extern "C" [[gnu::visibility("default")]]
+void __sanitizer_cov_8bit_counters_init(uint8_t* start, uint8_t* stop) {
+    // Every instrumented module of the executable registers the same
+    // section; shared libraries their own.
+    for (unsigned r = 0; r < coverage_region_count; ++r) {
+        if (coverage_regions[r].start == start) {
+            return;
+        }
+    }
+    if (coverage_region_count < coverage_regions.size() && start < stop) {
+        coverage_regions[coverage_region_count++] = {start, stop};
+    }
 }

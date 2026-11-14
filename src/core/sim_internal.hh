@@ -28,6 +28,7 @@
 
 #include <seastar/core/sim.hh>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -146,6 +147,9 @@ std::chrono::nanoseconds timer_jitter() noexcept;
 struct summary {
     uint64_t decisions = 0;
     uint64_t hash = 0;
+    // Decisions of each stream, for tools that override one (e.g. the
+    // explorer, mutating a run).
+    std::array<uint64_t, 16> drawn{};
 };
 summary local_summary() noexcept;
 
