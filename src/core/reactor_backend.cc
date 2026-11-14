@@ -979,7 +979,11 @@ reactor_backend_epoll::wait_and_process(int timeout, const sigset_t* active_sigm
             // once per source.
             static thread_local std::unordered_set<int> reported;
             int fd = !pfd ? -1 : evt.data.ptr == &_steady_clock_timer_reactor_thread ? -2 : pfd->fd.get();
-            if (reported.insert(fd).second) {
+            // Except the aio eventfd: the sim backend does storage I/O itself,
+            // not through kernel aio, so only this thread writes it, to end
+            // the aio eventfd loop when the reactor stops.
+            bool own = _r._aio_eventfd && fd == _r._aio_eventfd->get_fd();
+            if (!own && reported.insert(fd).second) {
                 seastar_logger.warn("sim: a real event ({}) reached the deterministic simulation;"
                         " the run is not reproducible", fd == -1 ? "wakeup eventfd" : fd == -2 ? "steady clock timerfd"
                         : fmt::format("fd {}", fd));
