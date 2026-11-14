@@ -1263,6 +1263,10 @@ struct nemesis_config {
     // Nodes the nemesis cuts off and crashes: those below this number (0:
     // all), e.g. the servers, not the client driving the workload.
     unsigned targets = 0;
+    // No faults before this virtual time from the start, e.g. until the
+    // cluster has formed (a node that crashes while joining may not be
+    // allowed back).
+    int64_t start_ns = 0;
 };
 
 nemesis_config& nemesis() noexcept {
@@ -1299,6 +1303,8 @@ nemesis_config& nemesis() noexcept {
                 c.down_max_ns = int64_t(v * 1e6);
             } else if (k == "targets") {
                 c.targets = unsigned(v);
+            } else if (k == "start_ms") {
+                c.start_ns = int64_t(v * 1e6);
             }
         }
         c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0;
@@ -1353,7 +1359,7 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
         return;
     }
     if (st.nemesis_next_ns == 0) {
-        st.nemesis_next_ns = now + n.interval_ns;
+        st.nemesis_next_ns = std::max(now, virtual_epoch + n.start_ns) + n.interval_ns;
     }
     if (st.isolated > 0 && now >= st.heal_at) {
         sim_logger.info("nemesis: partition of node {} heals", st.isolated - 1);
