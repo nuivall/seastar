@@ -492,7 +492,7 @@ std::chrono::nanoseconds timer_jitter() noexcept {
 
 namespace {
 
-int64_t decide_preempt_countdown() noexcept {
+[[maybe_unused]] int64_t decide_preempt_countdown() noexcept {
     // Log-uniform between 2^min_bits and 2^max_bits preemption checks:
     // 2^14..2^20 at chaos 0, close to a real task quota, so work runs at
     // nearly normal speed (every preemption costs a pass of the event loop
@@ -739,7 +739,7 @@ bool advances_time() noexcept {
     return local_engine != nullptr;
 }
 
-int64_t read_virtual_time() noexcept {
+[[maybe_unused]] int64_t read_virtual_time() noexcept {
     if (advances_time()) {
         return state().virtual_ns.fetch_add(global_config.clock_read_cost.count(), std::memory_order_relaxed)
                 + global_config.clock_read_cost.count();
