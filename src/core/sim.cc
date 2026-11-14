@@ -63,6 +63,7 @@ static logger sim_logger("sim");
 
 namespace internal {
 mode current_mode = mode::off;
+void release_node_on_exit() noexcept;
 }
 
 namespace {
@@ -413,6 +414,13 @@ void configure(config cfg) {
     internal::current_mode = global_config.mode;
     if (active()) {
         map_cluster_state();
+        // exit() does not reach the _exit() above (libc calls the system
+        // call directly).
+        static bool registered = false;
+        if (!registered) {
+            registered = true;
+            std::atexit([] { internal::release_node_on_exit(); });
+        }
     }
     if (active() && !global_config.repro_out.empty()) {
         write_repro_header();
@@ -904,6 +912,26 @@ time_t time(time_t* t) {
 
 }
 
+namespace seastar::sim::internal {
+void release_node_on_exit() noexcept;
+}
+
+extern "C" {
+
+[[gnu::visibility("default")]]
+void _exit(int status) {
+    seastar::sim::internal::release_node_on_exit();
+    ::syscall(SYS_exit_group, status);
+    __builtin_unreachable();
+}
+
+[[gnu::visibility("default")]]
+void _Exit(int status) {
+    _exit(status);
+}
+
+}
+
 // Entropy from the operating system (getrandom(), getentropy(),
 // arc4random()) is the other input that differs from run to run: libraries
 // seed their own generators with it (c-ares, for one, sizes the nodes of
@@ -1232,6 +1260,9 @@ struct nemesis_config {
     double crash = 0;               // chance per tick to crash a node
     int64_t down_min_ns = 100'000'000;
     int64_t down_max_ns = 10'000'000'000;
+    // Nodes the nemesis cuts off and crashes: those below this number (0:
+    // all), e.g. the servers, not the client driving the workload.
+    unsigned targets = 0;
 };
 
 nemesis_config& nemesis() noexcept {
@@ -1266,6 +1297,8 @@ nemesis_config& nemesis() noexcept {
                 c.down_min_ns = int64_t(v * 1e6);
             } else if (k == "down_max_ms") {
                 c.down_max_ns = int64_t(v * 1e6);
+            } else if (k == "targets") {
+                c.targets = unsigned(v);
             }
         }
         c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0;
@@ -1329,8 +1362,9 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
     }
     while (now >= st.nemesis_next_ns) {
         st.nemesis_next_ns += n.interval_ns;
+        auto targets = n.targets ? std::min(n.targets, global_config.nodes) : global_config.nodes;
         if (st.isolated == 0 && chance(stream::nemesis, n.partition)) {
-            st.isolated = int32_t(decide(stream::nemesis, global_config.nodes)) + 1;
+            st.isolated = int32_t(decide(stream::nemesis, targets)) + 1;
             auto lo = std::log(double(n.partition_min_ns)), hi = std::log(double(std::max(n.partition_max_ns, n.partition_min_ns)));
             auto d = int64_t(std::exp(lo + unit(next(stream::nemesis)) * (hi - lo)));
             st.heal_at = now + d;
@@ -1345,7 +1379,7 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
         if (st.crash_pending == 0 && st.down == 0 && chance(stream::nemesis, n.crash)) {
             auto shards = st.expected / global_config.nodes;
             std::vector<unsigned> live;
-            for (unsigned node = 0; node < global_config.nodes; ++node) {
+            for (unsigned node = 0; node < targets; ++node) {
                 if (st.slots[node * shards].running) {
                     live.push_back(node);
                 }
@@ -1605,6 +1639,37 @@ void pacer::stop(unsigned shard) noexcept {
     }
     if (st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1) {
         pick_next(st);
+    }
+}
+
+// A node of a cluster that exits without stopping its reactors (exit(),
+// _exit(): e.g. Scylla when it learns that it was banned from the cluster)
+// still has running slots, maybe the turn: the rest of the simulation
+// would wait for it forever.  Release them, as pacer::stop() would.  The
+// exit happens on the slot holding the turn, so at a decided point.
+void release_node_on_exit() noexcept {
+    if (!deterministic() || shared_state == &local_state) {
+        return;
+    }
+    auto& st = state();
+    locked g(st);
+    auto shards = st.expected / std::max(global_config.nodes, 1u);
+    bool released = false, had_turn = false;
+    for (unsigned sh = 0; sh < shards; ++sh) {
+        auto slot = global_config.node * shards + sh;
+        if (slot < max_slots && st.slots[slot].running) {
+            st.slots[slot].running = 0;
+            st.slots[slot].parked = -1;
+            released = true;
+            had_turn |= st.turn.load(std::memory_order_relaxed) == int32_t(slot) + 1;
+        }
+    }
+    if (released) {
+        sim_logger.info("node {} exits", global_config.node);
+        std::fflush(nullptr);
+        if (had_turn) {
+            pick_next(st);
+        }
     }
 }
 
