@@ -22,7 +22,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 /// \file
 /// Seeded decision source for exploratory testing.
@@ -89,9 +91,15 @@ bool chance(stream s, double probability) noexcept;
 /// Returns a raw 64-bit value from the stream.
 uint64_t next(stream s) noexcept;
 
-/// Decides whether the named fault point fires now.  Always false unless
-/// the source is active and the fault probability is positive.
+/// Decides whether the named fault point fires now, with the chance the
+/// fault plan (the nemesis configuration, "faults=") gives it, or else
+/// --sim-fault-probability; never before the plan's start time.  Always
+/// false unless the source is active.  Each firing is logged.
 bool fault(std::string_view name) noexcept;
+
+/// The names of the fault points in the fault plan, for the application to
+/// arm at startup.
+std::vector<std::string> fault_points();
 
 /// Deterministic mode: virtual monotonic time in nanoseconds.
 int64_t virtual_now() noexcept;

@@ -461,16 +461,6 @@ bool chance(stream s, double probability) noexcept {
     return unit(next(s)) < probability;
 }
 
-bool fault(std::string_view name) noexcept {
-    if (!active() || global_config.fault_probability <= 0) {
-        return false;
-    }
-    bool fire = chance(stream::fault, global_config.fault_probability);
-    if (fire) {
-        sim_logger.debug("fault point {} fires", name);
-    }
-    return fire;
-}
 
 bool should_shuffle() noexcept {
     return chance(stream::tasks, global_config.chaos);
@@ -1292,6 +1282,11 @@ struct nemesis_config {
     // cluster has formed (a node that crashes while joining may not be
     // allowed back).
     int64_t start_ns = 0;
+    // Fault points of the application (e.g. Scylla's error injections) and
+    // the chance that each fires when reached: "faults=name[:p];...", p
+    // defaulting to fault_probability.
+    std::map<std::string, double, std::less<>> points;
+    double point_probability = 0.01;
 };
 
 nemesis_config& nemesis() noexcept {
@@ -1310,7 +1305,18 @@ nemesis_config& nemesis() noexcept {
             }
             auto k = line.substr(0, eq);
             auto v = std::strtod(line.c_str() + eq + 1, nullptr);
-            if (k == "interval_ms") {
+            if (k == "faults") {
+                std::istringstream items(line.substr(eq + 1));
+                std::string item;
+                while (std::getline(items, item, ';')) {
+                    auto colon = item.find(':');
+                    if (!item.empty()) {
+                        c.points[item.substr(0, colon)] = colon == std::string::npos ? -1 : std::strtod(item.c_str() + colon + 1, nullptr);
+                    }
+                }
+            } else if (k == "fault_probability") {
+                c.point_probability = v;
+            } else if (k == "interval_ms") {
                 c.interval_ns = int64_t(v * 1e6);
             } else if (k == "partition") {
                 c.partition = v;
@@ -1333,10 +1339,16 @@ nemesis_config& nemesis() noexcept {
             }
         }
         c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0;
+        for (auto& [name, p] : c.points) {
+            if (p < 0) {
+                p = c.point_probability;
+            }
+        }
         return c;
     }();
     return cfg;
 }
+
 
 void wake_all(cluster_state& st) noexcept {
     for (unsigned s = 0; s < st.expected; ++s) {
@@ -1745,4 +1757,38 @@ void seastar::sim::internal::start_preempt_countdown() noexcept {
         countdown = started_at = decide_preempt_countdown();
     }
 #endif
+}
+
+namespace seastar::sim {
+
+bool fault(std::string_view name) noexcept {
+    if (!active()) {
+        return false;
+    }
+    // The fault plan's chance for this point, else the global one.
+    auto& plan = internal::nemesis();
+    auto it = plan.points.find(name);
+    double p = it != plan.points.end() ? it->second : global_config.fault_probability;
+    if (p <= 0) {
+        return false;
+    }
+    // Like the other faults, none before the plan's start time.
+    if (deterministic() && virtual_now() < virtual_epoch + plan.start_ns) {
+        return false;
+    }
+    bool fire = chance(stream::fault, p);
+    if (fire) {
+        sim_logger.info("nemesis: fault point {} fires", name);
+    }
+    return fire;
+}
+
+std::vector<std::string> fault_points() {
+    std::vector<std::string> names;
+    for (auto& [name, p] : internal::nemesis().points) {
+        names.push_back(name);
+    }
+    return names;
+}
+
 }
