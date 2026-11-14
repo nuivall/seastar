@@ -61,6 +61,9 @@ namespace {
 
 config global_config;
 
+// Restarts of this node so far, in a simulated cluster with crashes.
+unsigned incarnation = 0;
+
 uint64_t splitmix64(uint64_t& x) noexcept {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -114,7 +117,8 @@ public:
         uint64_t base = global_config.seed;
         for (size_t i = 0; i < stream_count; ++i) {
             uint64_t x = base ^ (uint64_t(shard) << 32) ^ (uint64_t(i) << 56)
-                    ^ (uint64_t(global_config.node) * 0x9e3779b97f4a7c15ULL);
+                    ^ (uint64_t(global_config.node) * 0x9e3779b97f4a7c15ULL)
+                    ^ (uint64_t(incarnation) * 0xd1b54a32d192ed03ULL);
             _gens.emplace_back(splitmix64(x));
         }
         for (auto& o : global_config.overrides) {
@@ -548,6 +552,13 @@ struct cluster_state {
     int64_t heal_at = 0;
     uint32_t resets_pending = 0;
     uint64_t reset_choice = 0;
+    // Node + 1 to crash at its next turn; node + 1 down until it has
+    // restarted, and the virtual time at which it does; restarts so far
+    // per node (mixed into the seeds of each incarnation).
+    int32_t crash_pending = 0;
+    int32_t down = 0;
+    int64_t restart_at = 0;
+    uint32_t incarnation[256] = {};
 };
 
 }
@@ -616,6 +627,21 @@ void map_cluster_state() {
     state().virtual_ns.compare_exchange_strong(zero, virtual_epoch);
     // Nodes start one after another, so that their startups (which read
     // the shared clock) do not interleave in real time.
+    auto& st = state();
+    if (st.down == int32_t(global_config.node) + 1) {
+        // A restart after a crash: wait until the rest of the cluster has
+        // reached the restart time and stopped (turn -2), so this startup
+        // does not run concurrently with it.
+        while (true) {
+            auto seq = st.turn_seq.load(std::memory_order_acquire);
+            if (st.turn.load(std::memory_order_relaxed) == -2) {
+                break;
+            }
+            ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&st.turn_seq), FUTEX_WAIT, seq, nullptr, nullptr, 0);
+        }
+        incarnation = st.incarnation[global_config.node];
+        return;
+    }
     auto& next = state().startup_next_node;
     while (true) {
         auto n = next.load(std::memory_order_acquire);
@@ -647,6 +673,8 @@ int64_t read_virtual_time() noexcept {
 int64_t virtual_now() noexcept {
     return state().virtual_ns.load(std::memory_order_relaxed);
 }
+
+void (*internal::on_node_crash)(unsigned node) noexcept = nullptr;
 
 bool internal::link_blocked(unsigned a, unsigned b) noexcept {
     auto iso = state().isolated;
@@ -855,6 +883,18 @@ void notify(cluster_state& st) noexcept {
 void nemesis_tick(cluster_state& st, int64_t now) noexcept;
 int64_t nemesis_deadline(cluster_state& st) noexcept;
 
+// Once virtual time reaches the restart of a crashed node, nothing runs
+// until the node has come back (pacer::start()), so the real time its
+// relaunch takes does not show in the run.  Turn -2: waiting for it.
+bool wait_for_restart(cluster_state& st, int64_t now) noexcept {
+    if (st.down > 0 && now >= st.restart_at) {
+        st.turn.store(-2, std::memory_order_relaxed);
+        notify(st);
+        return true;
+    }
+    return false;
+}
+
 // Picks the next slot to run.  Runnable slots are those running and not
 // parked (or parked but woken).  If none is runnable, time jumps to the
 // earliest deadline and the slots parked until then become runnable.
@@ -869,6 +909,9 @@ void pick_next(cluster_state& st) noexcept {
     // little), so parked slots whose deadline passed become runnable.
     auto now = st.virtual_ns.load(std::memory_order_relaxed);
     nemesis_tick(st, now);
+    if (wait_for_restart(st, now)) {
+        return;
+    }
     for (unsigned s = 0; s < n; ++s) {
         if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
             st.slots[s].woken = true;
@@ -888,6 +931,9 @@ void pick_next(cluster_state& st) noexcept {
         // Nemesis events are deadlines too: a partition heal must wake the
         // slots waiting for data held back by it.
         earliest = std::min(earliest, nemesis_deadline(st));
+        if (st.down > 0) {
+            earliest = std::min(earliest, st.restart_at);
+        }
         if (earliest == pacer::no_deadline) {
             // Every slot waits for something outside the simulation (a
             // real socket, a signal); let them all wait for real.
@@ -898,6 +944,9 @@ void pick_next(cluster_state& st) noexcept {
         advance_virtual_time(earliest);
         now = st.virtual_ns.load(std::memory_order_relaxed);
         nemesis_tick(st, now);
+        if (wait_for_restart(st, now)) {
+            return;
+        }
         for (unsigned s = 0; s < n; ++s) {
             if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
                 st.slots[s].woken = true;
@@ -940,6 +989,9 @@ struct nemesis_config {
     int64_t partition_min_ns = 100'000'000;
     int64_t partition_max_ns = 10'000'000'000;
     double reset = 0;               // chance per tick to reset a connection
+    double crash = 0;               // chance per tick to crash a node
+    int64_t down_min_ns = 100'000'000;
+    int64_t down_max_ns = 10'000'000'000;
 };
 
 nemesis_config& nemesis() noexcept {
@@ -968,9 +1020,15 @@ nemesis_config& nemesis() noexcept {
                 c.partition_max_ns = int64_t(v * 1e6);
             } else if (k == "reset") {
                 c.reset = v;
+            } else if (k == "crash") {
+                c.crash = v;
+            } else if (k == "down_min_ms") {
+                c.down_min_ns = int64_t(v * 1e6);
+            } else if (k == "down_max_ms") {
+                c.down_max_ns = int64_t(v * 1e6);
             }
         }
-        c.enabled = c.partition > 0 || c.reset > 0;
+        c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0;
         return c;
     }();
     return cfg;
@@ -991,6 +1049,11 @@ unsigned live_nodes(cluster_state& st) noexcept {
     unsigned live = 0;
     auto shards = st.expected / std::max(global_config.nodes, 1u);
     for (unsigned node = 0; node < global_config.nodes; ++node) {
+        if (st.down == int32_t(node) + 1) {
+            // Crashed, and will be back.
+            ++live;
+            continue;
+        }
         for (unsigned sh = 0; sh < shards; ++sh) {
             if (st.slots[node * shards + sh].running) {
                 ++live;
@@ -1039,6 +1102,29 @@ void nemesis_tick(cluster_state& st, int64_t now) noexcept {
             st.reset_choice = next(stream::nemesis);
             wake_all(st);
         }
+        if (st.crash_pending == 0 && st.down == 0 && chance(stream::nemesis, n.crash)) {
+            auto shards = st.expected / global_config.nodes;
+            std::vector<unsigned> live;
+            for (unsigned node = 0; node < global_config.nodes; ++node) {
+                if (st.slots[node * shards].running) {
+                    live.push_back(node);
+                }
+            }
+            if (live.size() >= 2) {
+                auto node = live[decide(stream::nemesis, live.size())];
+                auto lo = std::log(double(n.down_min_ns)), hi = std::log(double(std::max(n.down_max_ns, n.down_min_ns)));
+                auto d = int64_t(std::exp(lo + unit(next(stream::nemesis)) * (hi - lo)));
+                st.crash_pending = int32_t(node) + 1;
+                st.restart_at = now + d;
+                sim_logger.info("nemesis: node {} will crash, and restart after {}ms", node, d / 1'000'000);
+                // Run it soon, so the crash happens now.
+                for (unsigned sh = 0; sh < shards; ++sh) {
+                    if (st.slots[node * shards + sh].parked >= 0) {
+                        st.slots[node * shards + sh].woken = 1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1077,6 +1163,34 @@ void wait_turn(cluster_state& st, unsigned slot) noexcept {
     }
 }
 
+}
+
+// Called with the state locked by a slot that just got the turn: if the
+// nemesis decided to crash this node, crash it now, as abruptly as kill -9.
+void maybe_crash(cluster_state& st) noexcept {
+    if (st.crash_pending != int32_t(global_config.node) + 1) {
+        return;
+    }
+    auto node = global_config.node;
+    auto shards = this_smp_shard_count();
+    for (unsigned sh = 0; sh < shards; ++sh) {
+        auto& sl = st.slots[node * shards + sh];
+        sl.running = 0;
+        sl.parked = -1;
+        sl.woken = 0;
+    }
+    st.started -= shards;
+    st.crash_pending = 0;
+    st.down = int32_t(node) + 1;
+    ++st.incarnation[node];
+    sim_logger.info("nemesis: node {} crashes", node);
+    if (on_node_crash) {
+        on_node_crash(node);
+    }
+    wake_all(st);
+    pick_next(st);
+    unlock(st);
+    ::_exit(77);
 }
 
 void startup_sequencer::init(unsigned shards) noexcept {
@@ -1121,13 +1235,18 @@ void pacer::start(unsigned shard) noexcept {
     }
     st.slots[slot].running = 1;
     st.slots[slot].parked = -1;
+    bool restarting = st.down == int32_t(global_config.node) + 1;
     // This node's startup is over once all its shards got here; let the
-    // next node start (see wait_for_startup_turn()).
-    if (++local_started() == this_smp_shard_count()) {
+    // next node start (see map_cluster_state()).
+    if (++local_started() == this_smp_shard_count() && !restarting) {
         st.startup_next_node.fetch_add(1, std::memory_order_release);
         futex(&st.startup_next_node, FUTEX_WAKE, INT32_MAX);
     }
     if (++st.started == st.expected) {
+        if (restarting) {
+            sim_logger.info("nemesis: node {} is back", global_config.node);
+            st.down = 0;
+        }
         pick_next(st);
     }
     unlock(st);
@@ -1145,6 +1264,7 @@ void pacer::yield(unsigned shard) noexcept {
     locked g(st);
     pick_next(st);
     wait_turn(st, my_slot(shard));
+    maybe_crash(st);
 }
 
 bool pacer::park(unsigned shard, int64_t deadline) noexcept {
@@ -1163,6 +1283,7 @@ bool pacer::park(unsigned shard, int64_t deadline) noexcept {
     wait_turn(st, slot);
     st.slots[slot].parked = -1;
     st.slots[slot].woken = 0;
+    maybe_crash(st);
     return true;
 }
 

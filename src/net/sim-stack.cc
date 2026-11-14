@@ -527,6 +527,40 @@ void reset_connection(uint64_t choice) {
     }
 }
 
+// A crashed node's listeners vanish and its connections are reset (the
+// peers see them close); its own ends count as released, so a connection
+// is freed once the peer lets go too.  Called with the pacer state locked:
+// no pacer calls here.
+void node_crashed(unsigned crashed) noexcept {
+    auto& st = net();
+    for (auto& l : st.listeners) {
+        if (l.in_use && l.node == crashed) {
+            std::memset(&l, 0, sizeof(l));
+        }
+    }
+    for (auto& c : st.conns) {
+        if (!c.in_use) {
+            continue;
+        }
+        for (unsigned side = 0; side < 2; ++side) {
+            if (c.node[side] == crashed) {
+                c.reset = 1;
+                c.released[side] = 1;
+            }
+        }
+        if (c.released[0] && c.released[1]) {
+            std::memset(static_cast<void*>(&c), 0, sizeof(c) - sizeof(c.rings));
+            c.rings[0].head = c.rings[0].tail = c.rings[1].head = c.rings[1].tail = 0;
+            c.rings[0].last_deliver_at = c.rings[1].last_deliver_at = 0;
+        }
+    }
+}
+
+[[maybe_unused]] const bool node_crashed_registered = [] {
+    sim::internal::on_node_crash = node_crashed;
+    return true;
+}();
+
 // --- listening and connecting --------------------------------------------
 
 sim_addr node_address(unsigned n) {

@@ -120,34 +120,66 @@ future<uint64_t> client(socket_address server, unsigned connections, unsigned me
     uint64_t digest = 0;
     co_await coroutine::parallel_for_each(std::views::iota(0u, connections), [&] (unsigned c) -> future<> {
         std::mt19937_64 rng(sim::active() ? sim::next(sim::stream::user) : c);
-        auto s = co_await connect_retry(server);
-        auto in = s.input();
-        auto out = s.output();
+        std::optional<connected_socket> s;
+        std::optional<input_stream<char>> in;
+        std::optional<output_stream<char>> out;
         for (unsigned m = 0; m < messages; ++m) {
             auto size = 1 + rng() % 40000;
             sstring msg(sstring::initialized_later(), size);
             for (auto& ch : msg) {
                 ch = 'a' + (c + m) % 26;
             }
-            co_await out.write(msg);
-            co_await out.flush();
-            size_t got = 0;
-            while (got < size) {
-                auto buf = co_await in.read();
-                if (buf.empty()) {
-                    throw std::runtime_error("connection closed early");
-                }
-                for (auto ch : std::string_view(buf.get(), buf.size())) {
-                    if (ch != 'a' + char((c + m) % 26)) {
-                        throw std::runtime_error("corrupt echo");
+            // Survive server crashes and connection resets: reconnect and
+            // send the message again.
+            for (int attempt = 0;; ++attempt) {
+                bool failed = false;
+                try {
+                    if (!s) {
+                        s = co_await connect_retry(server);
+                        in = s->input();
+                        out = s->output();
                     }
+                    co_await out->write(msg);
+                    co_await out->flush();
+                    size_t got = 0;
+                    while (got < size) {
+                        auto buf = co_await in->read();
+                        if (buf.empty()) {
+                            throw std::runtime_error("connection closed early");
+                        }
+                        for (auto ch : std::string_view(buf.get(), buf.size())) {
+                            if (ch != 'a' + char((c + m) % 26)) {
+                                throw std::logic_error("corrupt echo");
+                            }
+                        }
+                        got += buf.size();
+                        digest = mix(digest, (uint64_t(c) << 48) ^ (uint64_t(m) << 32) ^ buf.size());
+                        digest = mix(digest, std::chrono::steady_clock::now().time_since_epoch().count());
+                    }
+                } catch (std::logic_error&) {
+                    throw;
+                } catch (...) {
+                    if (attempt == 100) {
+                        throw;
+                    }
+                    failed = true;
                 }
-                got += buf.size();
-                digest = mix(digest, (uint64_t(c) << 48) ^ (uint64_t(m) << 32) ^ buf.size());
-                digest = mix(digest, std::chrono::steady_clock::now().time_since_epoch().count());
+                if (!failed) {
+                    break;
+                }
+                digest = mix(digest, 0xdead);
+                try {
+                    co_await out->close();
+                } catch (...) {
+                }
+                in.reset();
+                out.reset();
+                s.reset();
             }
         }
-        co_await out.close();
+        if (out) {
+            co_await out->close();
+        }
     });
     auto q = co_await connect_retry(server);
     auto out = q.output();

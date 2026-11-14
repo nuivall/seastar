@@ -155,6 +155,11 @@ void account_task() noexcept;
 /// and whether a connection reset is pending (if so, `choice` decides
 /// which connection).  Only for the slot holding the turn.
 bool link_blocked(unsigned node_a, unsigned node_b) noexcept;
+
+/// Set by the simulated network: forgets a crashed node's listeners and
+/// resets its connections.  Called with the pacer state locked, by the
+/// crashing node's slot holding the turn; must not call into the pacer.
+extern void (*on_node_crash)(unsigned node) noexcept;
 int64_t partition_heal_time() noexcept;
 bool take_connection_reset(uint64_t& choice) noexcept;
 
