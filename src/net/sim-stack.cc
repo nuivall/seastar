@@ -214,9 +214,6 @@ unsigned node() noexcept {
     return sim::get_config().node;
 }
 
-// Resets the choice-th connection in use (if any): both ends see it close.
-void reset_connection(uint64_t choice);
-
 // --- waiting --------------------------------------------------------------
 
 // Pending operations of this shard, retried whenever the shard polls.

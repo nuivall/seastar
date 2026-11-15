@@ -850,7 +850,6 @@ void map_cluster_state() {
     state().virtual_ns.compare_exchange_strong(zero, virtual_epoch);
     // Nodes start one after another, so that their startups (which read
     // the shared clock) do not interleave in real time.
-    auto& st = state();
     auto& next = state().startup_next_node;
     while (true) {
         auto n = next.load(std::memory_order_acquire);
