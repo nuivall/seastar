@@ -172,6 +172,10 @@ namespace internal {
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
 
+/// Deterministic mode: extra latency of a message this node sends now: zero
+/// unless its network is in a slow window (see the disruptions in sim.cc).
+std::chrono::nanoseconds slow_network_delay() noexcept;
+
 /// Deterministic mode: sets the file's modification time to the virtual
 /// wall-clock time.  The kernel stamps writes with the real time, and
 /// programs read it back (e.g. as the age of a file after a restart), so

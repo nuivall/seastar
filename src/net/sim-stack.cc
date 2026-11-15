@@ -206,8 +206,8 @@ int64_t now() noexcept {
 }
 
 int64_t latency() noexcept {
-    // Up to 1ms, decided; the network is otherwise perfect for now.
-    return int64_t(sim::decide(sim::stream::net, 1'000'000));
+    // Up to 1ms, decided; more while this node's network is slow.
+    return int64_t(sim::decide(sim::stream::net, 1'000'000)) + sim::internal::slow_network_delay().count();
 }
 
 unsigned node() noexcept {

@@ -70,7 +70,7 @@ enum class stream : uint8_t {
     user,       ///< application-level randomness
     schedule,   ///< deterministic mode: which shard runs next
     net,        ///< sim network: delivery latency
-    nemesis,    ///< unused (kept so that stream numbers do not change)
+    disruption, ///< deterministic mode: shard stalls and slow network windows
     count_,
 };
 

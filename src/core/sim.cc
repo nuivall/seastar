@@ -116,7 +116,7 @@ struct generator {
 
 constexpr size_t stream_count = size_t(stream::count_);
 
-const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"};
+const char* stream_names[] = {"tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "disruption"};
 static_assert(std::size(stream_names) == stream_count);
 
 // Counts the decisions logged in the whole simulation (see --sim-decision-log).
@@ -737,6 +737,8 @@ struct slot_state {
     uint8_t woken;
     // Deadline of a parked slot, -1 when not parked.
     int64_t parked;
+    // Stalled (see maybe_stall()): not runnable before this virtual time.
+    int64_t stalled_until;
 };
 
 struct cluster_state {
@@ -1348,14 +1350,91 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
     sim_logger.info("branch point at {}ms: salt {}", (now - virtual_epoch) / 1'000'000, *salt);
 }
 
+// ---- Disruptions -----------------------------------------------------------
+//
+// Timing only (no faults): now and then a shard stalls -- it cannot run for
+// a while, as on a starved CPU, while the rest of the cluster goes on and
+// its timers and messages wait -- and a node's network is slow for a while.
+// Seconds-long hiccups a few percent of the time, scheduled on virtual time
+// from the disruption stream, so runs replay exactly; none at chaos 0.
+
+// About a third of the nodes stall four times as often, as on a shared
+// host.  From the seed and the node (the nodes of a cluster share a seed).
+unsigned disruption_rate_factor() noexcept {
+    uint64_t z = global_config.seed ^ (uint64_t(global_config.node + 1) * 0x9e3779b97f4a7c15ull);
+    return splitmix64(z) % 3 == 0 ? 4 : 1;
+}
+
+int64_t disruption_interval(double c) noexcept {
+    // Every 5s .. 60s / chaos.
+    return log_uniform(stream::disruption, 5'000'000'000,
+            std::max<int64_t>(int64_t(60e9 / (c * disruption_rate_factor())), 5'000'000'000));
+}
+
+thread_local int64_t next_stall_at = -1;
+
+// Called with the state locked by a slot about to give up the turn.
+void maybe_stall(cluster_state& st, unsigned slot) noexcept {
+    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    if (c <= 0) {
+        return;
+    }
+    auto now = st.virtual_ns.load(std::memory_order_relaxed);
+    if (next_stall_at < 0) {
+        next_stall_at = now + disruption_interval(c);
+        return;
+    }
+    if (now < next_stall_at) [[likely]] {
+        return;
+    }
+    // 10ms .. 5s x chaos.
+    auto d = log_uniform(stream::disruption, 10'000'000, std::max<int64_t>(int64_t(5e9 * c), 10'000'000));
+    st.slots[slot].stalled_until = now + d;
+    next_stall_at = now + d + disruption_interval(c);
+    sim_logger.info("disruption: shard {} of node {} stalls for {}ms", this_shard_id(), global_config.node,
+            d / 1'000'000);
+}
+
+thread_local int64_t next_window_at = -1;
+thread_local int64_t window_end = 0;
+
+}
+
+std::chrono::nanoseconds slow_network_delay() noexcept {
+    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    if (!deterministic() || c <= 0) {
+        return {};
+    }
+    auto now = virtual_now();
+    if (next_window_at < 0) {
+        next_window_at = now + disruption_interval(c);
+    }
+    if (now >= next_window_at) {
+        // A window of 100ms .. 4s x chaos.
+        auto len = log_uniform(stream::disruption, 100'000'000, std::max<int64_t>(int64_t(4e9 * c), 100'000'000));
+        window_end = now + len;
+        next_window_at = window_end + disruption_interval(c);
+        sim_logger.info("disruption: the network of node {} is slow for {}ms", global_config.node, len / 1'000'000);
+    }
+    if (now >= window_end) [[likely]] {
+        return {};
+    }
+    // Each message sent in the window: 1ms .. 500ms x chaos more.
+    return std::chrono::nanoseconds(log_uniform(stream::disruption, 1'000'000,
+            std::max<int64_t>(int64_t(5e8 * c), 1'000'000)));
+}
+
+namespace {
+
 void pick_next(cluster_state& st) noexcept {
     auto n = st.expected;
-    auto runnable = [&] (unsigned s) {
-        return st.slots[s].running && (st.slots[s].parked < 0 || st.slots[s].woken);
-    };
     // Virtual time also moves while shards run (each clock read costs a
     // little), so parked slots whose deadline passed become runnable.
     auto now = st.virtual_ns.load(std::memory_order_relaxed);
+    auto runnable = [&] (unsigned s) {
+        return st.slots[s].running && (st.slots[s].parked < 0 || st.slots[s].woken)
+                && st.slots[s].stalled_until <= now;
+    };
     maybe_branch(st, now);
     for (unsigned s = 0; s < n; ++s) {
         if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
@@ -1370,7 +1449,11 @@ void pick_next(cluster_state& st) noexcept {
         int64_t earliest = pacer::no_deadline;
         for (unsigned s = 0; s < n; ++s) {
             if (st.slots[s].running && st.slots[s].parked >= 0) {
-                earliest = std::min(earliest, st.slots[s].parked);
+                // A woken slot is due as soon as its stall ends.
+                auto due = st.slots[s].woken ? now : st.slots[s].parked;
+                earliest = std::min(earliest, std::max(due, st.slots[s].stalled_until));
+            } else if (st.slots[s].running && st.slots[s].stalled_until > now) {
+                earliest = std::min(earliest, st.slots[s].stalled_until);
             }
         }
         if (earliest == pacer::no_deadline) {
@@ -1535,6 +1618,7 @@ void pacer::start(unsigned shard) noexcept {
 void pacer::yield(unsigned shard) noexcept {
     auto& st = state();
     locked g(st);
+    maybe_stall(st, my_slot(shard));
     pick_next(st);
     wait_turn(st, my_slot(shard));
     maybe_stop(st);
