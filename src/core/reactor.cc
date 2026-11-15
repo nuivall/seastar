@@ -1523,6 +1523,13 @@ cpu_stall_detector_linux_perf_event::try_make(cpu_stall_detector_config cfg) {
 
 
 std::unique_ptr<cpu_stall_detector> make_cpu_stall_detector(cpu_stall_detector_config cfg) {
+    if (sim::deterministic()) {
+        // Real CPU time means nothing on virtual time, and a perf event's
+        // mapping cannot be checkpointed (CRIU snapshots of simulated
+        // clusters), nor does every host allow one: the same detector
+        // everywhere.
+        return std::make_unique<cpu_stall_detector_posix_timer>(cfg);
+    }
     bool was_eaccess_failure = false;
     try {
         try {
