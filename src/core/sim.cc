@@ -1340,7 +1340,11 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         if (auto f = std::fopen((std::string(path) + ".frozen").c_str(), "w")) {
             std::fclose(f);
         }
-        sim_logger.info("branch point at {}ms: waiting for a salt in {}", (now - virtual_epoch) / 1'000'000, path);
+        // Not through the logger: its timestamp reads the clock, which moves
+        // virtual time, and a replay (whose salt is there from the start)
+        // does not get here.
+        std::fprintf(stderr, "sim - branch point at %lldms: waiting for a salt in %s\n",
+                (long long)((now - virtual_epoch) / 1'000'000), path);
         std::fflush(nullptr);
         // Not holding the lock while waiting: the simulation stands still
         // anyway, as this slot holds the turn.
