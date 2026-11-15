@@ -221,6 +221,13 @@ public:
         }
         ++_summary.decisions;
         uint64_t h = _summary.hash ^ (v + (uint64_t(s) << 1));
+        if (deterministic()) {
+            // And when it was taken: a run whose virtual time drifted (e.g.
+            // by one extra clock read) did not reproduce, even where the
+            // values happen to agree.
+            uint64_t t = uint64_t(virtual_now()) * 0x9e3779b97f4a7c15ull;
+            h ^= splitmix64(t);
+        }
         _summary.hash = splitmix64(h);
         return v;
     }
@@ -1525,9 +1532,11 @@ void wait_turn(cluster_state& st, unsigned slot) noexcept {
         auto r = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&st.turn_seq), FUTEX_WAIT, seq, &timeout, nullptr, 0);
         if (r == -1 && errno == ETIMEDOUT && !warned && turn > 0) {
             warned = true;
-            sim_logger.warn("slot {} has held the turn for over 10s of real time; if it does not finish, it is"
-                    " blocked outside the reactor (a mutex, a blocking syscall, waiting for another shard's thread),"
-                    " which cannot work when shards run one at a time", turn - 1);
+            // Not through the logger: this is a real-time event, and the
+            // logger's timestamp reads the clock, which moves virtual time.
+            std::fprintf(stderr, "sim - slot %d has held the turn for over 10s of real time; if it does not finish, it"
+                    " is blocked outside the reactor (a mutex, a blocking syscall, waiting for another shard's thread),"
+                    " which cannot work when shards run one at a time\n", int(turn - 1));
         }
         lock(st);
     }
