@@ -885,6 +885,11 @@ reactor_backend_epoll::task_quota_timer_thread_fn() {
         pfds[1].fd = _steady_clock_timer_timer_thread.get();
         pfds[1].events = POLL_IN;
         int r = poll(pfds, 2, -1);
+        if (r == -1 && errno == EINTR) {
+            // A signal, or a process restored by CRIU (which resumes a
+            // thread blocked in a system call with EINTR).
+            continue;
+        }
         SEASTAR_ASSERT(r != -1);
 
         uint64_t events;
