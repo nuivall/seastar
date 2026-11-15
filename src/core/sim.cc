@@ -630,10 +630,11 @@ std::chrono::nanoseconds chaos_stall() noexcept {
         return {};
     }
     auto now = steady_now_ns();
-    // Every 0.5s .. 10s / chaos (more often on a slow node).
+    // Every 5s .. 60s / chaos (more often on a slow node): seconds-long
+    // hiccups now and then (a few % of the time), not a slow machine.
     auto interval = [&] {
-        return log_uniform(stream::schedule, 500'000'000,
-                std::max<int64_t>(int64_t(10e9 / (c * stall_rate_factor())), 500'000'000));
+        return log_uniform(stream::schedule, 5'000'000'000,
+                std::max<int64_t>(int64_t(60e9 / (c * stall_rate_factor())), 5'000'000'000));
     };
     if (next_stall_ns < 0) {
         next_stall_ns = now + interval();
@@ -656,14 +657,14 @@ std::chrono::nanoseconds net_delay() noexcept {
     }
     auto now = steady_now_ns();
     if (next_window_ns < 0) {
-        next_window_ns = now + log_uniform(stream::net, 500'000'000, std::max<int64_t>(int64_t(10e9 / c), 500'000'000));
+        next_window_ns = now + log_uniform(stream::net, 5'000'000'000, std::max<int64_t>(int64_t(60e9 / c), 5'000'000'000));
     }
     if (now >= next_window_ns) {
-        // A slow window of 100ms .. 4s x chaos, every 0.5s .. 10s / chaos.
+        // A slow window of 100ms .. 4s x chaos, every 5s .. 60s / chaos.
         auto len = log_uniform(stream::net, 100'000'000, std::max<int64_t>(int64_t(4e9 * c), 100'000'000));
         window_end_ns = now + len;
-        next_window_ns = window_end_ns + log_uniform(stream::net, 500'000'000,
-                std::max<int64_t>(int64_t(10e9 / c), 500'000'000));
+        next_window_ns = window_end_ns + log_uniform(stream::net, 5'000'000'000,
+                std::max<int64_t>(int64_t(60e9 / c), 5'000'000'000));
         sim_logger.info("sim chaos: the network is slow for {}ms", len / 1'000'000);
     }
     if (now >= window_end_ns) [[likely]] {
