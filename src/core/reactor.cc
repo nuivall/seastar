@@ -1307,6 +1307,13 @@ void cpu_stall_detector::maybe_report() {
 //
 // We can do it a cheaper if we don't report suppressed backtraces.
 void cpu_stall_detector::on_signal() {
+    if (sim::deterministic()) {
+        // Its timer runs on real time: whether it fires (e.g. while a node
+        // waits at a branch point, or is checkpointed and restored) is not
+        // decided, and handling it reads the clock, which moves virtual
+        // time.  Stalls in real time mean nothing on virtual time anyway.
+        return;
+    }
     auto tasks_processed = engine().tasks_processed();
     auto last_seen = _last_tasks_processed_seen.load(std::memory_order_relaxed);
     if (!last_seen) {
@@ -1527,7 +1534,7 @@ std::unique_ptr<cpu_stall_detector> make_cpu_stall_detector(cpu_stall_detector_c
         // Real CPU time means nothing on virtual time, and a perf event's
         // mapping cannot be checkpointed (CRIU snapshots of simulated
         // clusters), nor does every host allow one: the same detector
-        // everywhere.
+        // everywhere, which ignores its signals (see on_signal()).
         return std::make_unique<cpu_stall_detector_posix_timer>(cfg);
     }
     bool was_eaccess_failure = false;
