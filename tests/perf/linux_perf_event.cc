@@ -25,6 +25,7 @@
  */
 
 #include <seastar/testing/linux_perf_event.hh>
+#include <seastar/core/sim.hh>
 #include <seastar/util/assert.hh>
 
 #include <linux/perf_event.h>
@@ -33,6 +34,11 @@
 #include <asm/unistd.h>
 
 linux_perf_event::linux_perf_event(const struct ::perf_event_attr& attr, pid_t pid, int cpu, int group_fd, unsigned long flags) {
+    if (seastar::sim::deterministic()) {
+        // Hardware counts mean nothing on virtual time, and a perf event
+        // cannot be checkpointed (CRIU snapshots of simulated clusters).
+        return;
+    }
     int ret = syscall(__NR_perf_event_open, &attr, pid, cpu, group_fd, flags);
     if (ret != -1) {
         _fd = ret; // ignore failures, can happen in constrained environments such as containers
