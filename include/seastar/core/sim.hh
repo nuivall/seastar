@@ -52,6 +52,13 @@ enum class mode : uint8_t {
     /// --sim-chaos -- is a decision, so a run is reproducible from its
     /// seed (and overrides).
     deterministic,
+    /// Real time, real I/O, real network and threads, but the chaos
+    /// perturbations (task order, extra preemptions, cross-shard and I/O
+    /// delivery, timer jitter, fault points) are decisions from the seed:
+    /// for programs that talk to the outside world, e.g. nodes driven by
+    /// a test over TCP.  Runs are not reproducible, but the seed is
+    /// recorded, so a failure can be retried under the same perturbations.
+    chaos,
 };
 
 /// Independent decision streams.  Each stream has its own generator, so

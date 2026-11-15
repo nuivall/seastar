@@ -4207,7 +4207,7 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , heapprof(*this, "heapprof", program_options::unused{})
 #endif
     , no_handle_interrupt(*this, "no-handle-interrupt", "ignore SIGINT (for gdb)")
-    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, deterministic)")
+    , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, deterministic, chaos)")
     , sim_seed(*this, "sim-seed", {}, "seed of the decision source (default: random)")
     , sim_chaos(*this, "sim-chaos", 0.5, "deterministic mode: chaos level, scales the perturbation probabilities, in [0, 1]")
     , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
@@ -4586,8 +4586,10 @@ static void configure_sim(const reactor_options& opts) {
 #else
         throw std::invalid_argument("--sim-mode deterministic needs seastar built with Seastar_SIM_CLOCK=ON");
 #endif
+    } else if (mode == "chaos") {
+        cfg.mode = sim::mode::chaos;
     } else {
-        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, deterministic", mode));
+        throw std::invalid_argument(fmt::format("Invalid --sim-mode {}: expected one of: off, deterministic, chaos", mode));
     }
     cfg.seed = opts.sim_seed ? opts.sim_seed.get_value() : std::random_device{}();
     cfg.chaos = opts.sim_chaos.get_value();

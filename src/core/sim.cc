@@ -53,6 +53,7 @@
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <optional>
 #include <unistd.h>
 #include <sys/time.h>
 #include <time.h>
@@ -95,6 +96,14 @@ struct generator {
         return (x << k) | (x >> (64 - k));
     }
 
+    // A branch of a run (see maybe_branch()): from here on, a different
+    // sequence, decided by the salt.
+    void mix(uint64_t salt) noexcept {
+        for (auto& w : s) {
+            w ^= splitmix64(salt);
+        }
+    }
+
     uint64_t operator()() noexcept {
         const uint64_t result = rotl(s[1] * 5, 7) * 9;
         const uint64_t t = s[1] << 17;
@@ -122,8 +131,13 @@ uint64_t next_log_seq() noexcept;
 uint64_t backtrace_from = UINT64_MAX;
 uint64_t backtrace_to = 0;
 
+// The salt of the branch the simulation took, if it changed since `epoch`
+// (see maybe_branch()).
+std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept;
+
 class shard_source {
     std::vector<generator> _gens;
+    uint32_t _branch_epoch = 0;
     std::array<uint64_t, stream_count> _drawn{};
     // (stream, index) -> value
     std::map<std::pair<uint8_t, uint64_t>, uint64_t> _overrides;
@@ -167,6 +181,11 @@ public:
     }
 
     uint64_t next(stream s) noexcept {
+        if (auto salt = branch_salt_since(_branch_epoch)) [[unlikely]] {
+            for (size_t i = 0; i < _gens.size(); ++i) {
+                _gens[i].mix(*salt ^ (uint64_t(i) << 56));
+            }
+        }
         // Always draw, so an override changes only its own decision.
         uint64_t v = _gens[size_t(s)]();
         auto index = _drawn[size_t(s)]++;
@@ -647,6 +666,10 @@ struct cluster_state {
     // Node + 1 whose disk the plan's disk faults hit (one per run, so that
     // a failing disk does not take a quorum down); 0 until the first.
     int32_t disk_victim = 0;
+    // Branching (see maybe_branch()): the salt, and how many times it was
+    // set (at most once).
+    uint64_t branch_salt = 0;
+    std::atomic<uint32_t> branch_epoch{0};
     // Node + 1 to crash at its next turn; node + 1 down until it has
     // restarted, and the virtual time at which it does; restarts so far
     // per node (mixed into the seeds of each incarnation).
@@ -674,6 +697,19 @@ cluster_state* shared_state = &local_state;
 
 cluster_state& state() noexcept {
     return *shared_state;
+}
+
+std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept {
+    if (!deterministic()) {
+        return std::nullopt;
+    }
+    auto& st = state();
+    auto e = st.branch_epoch.load(std::memory_order_acquire);
+    if (e == epoch) [[likely]] {
+        return std::nullopt;
+    }
+    epoch = e;
+    return st.branch_salt;
 }
 
 size_t cluster_size = 0;
@@ -1227,6 +1263,57 @@ bool wait_for_restart(cluster_state& st, int64_t now) noexcept {
 // earliest deadline and the slots parked until then become runnable.
 // Must be called with the state locked, by the holder of the turn (or the
 // last slot to start), so that the decision is taken deterministically.
+// Branching a run, for exploring many continuations of one prefix:
+// SEASTAR_SIM_BRANCH_AT_MS=t and SEASTAR_SIM_BRANCH_FILE=path make the
+// first turn at virtual time t or later (all other shards wait for their
+// turns: a consistent cut of the whole simulation) read a salt ("salt N")
+// from the file, waiting until it is there (writing path.frozen first), and
+// mix it into every decision stream of every shard (shard_source::next()).
+// So the run up to t does not depend on the salt, and the run is the same
+// whether the salt was there from the start or written while the
+// simulation waited -- e.g. after restoring checkpointed nodes (CRIU,
+// conductor.py --branches): a branch replays from scratch.
+void maybe_branch(cluster_state& st, int64_t now) noexcept {
+    static const auto at = [] () -> int64_t {
+        auto e = std::getenv("SEASTAR_SIM_BRANCH_AT_MS");
+        return e ? virtual_epoch + int64_t(std::strtod(e, nullptr) * 1e6) : -1;
+    }();
+    if (at < 0 || now < at || st.branch_epoch.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
+    const char* path = std::getenv("SEASTAR_SIM_BRANCH_FILE");
+    auto read_salt = [path] () -> std::optional<uint64_t> {
+        if (!path) {
+            return uint64_t(0);
+        }
+        std::ifstream in(path);
+        std::string key;
+        uint64_t salt;
+        if (in >> key >> salt && key == "salt") {
+            return salt;
+        }
+        return std::nullopt;
+    };
+    auto salt = read_salt();
+    if (!salt) {
+        if (auto f = std::fopen((std::string(path) + ".frozen").c_str(), "w")) {
+            std::fclose(f);
+        }
+        sim_logger.info("branch point at {}ms: waiting for a salt in {}", (now - virtual_epoch) / 1'000'000, path);
+        std::fflush(nullptr);
+        // Not holding the lock while waiting: the simulation stands still
+        // anyway, as this slot holds the turn.
+        unlock(st);
+        while (!(salt = read_salt())) {
+            ::usleep(20'000);
+        }
+        lock(st);
+    }
+    st.branch_salt = *salt;
+    st.branch_epoch.store(1, std::memory_order_release);
+    sim_logger.info("branch point at {}ms: salt {}", (now - virtual_epoch) / 1'000'000, *salt);
+}
+
 void pick_next(cluster_state& st) noexcept {
     auto n = st.expected;
     auto runnable = [&] (unsigned s) {
@@ -1235,6 +1322,7 @@ void pick_next(cluster_state& st) noexcept {
     // Virtual time also moves while shards run (each clock read costs a
     // little), so parked slots whose deadline passed become runnable.
     auto now = st.virtual_ns.load(std::memory_order_relaxed);
+    maybe_branch(st, now);
     nemesis_tick(st, now);
     if (wait_for_restart(st, now)) {
         return;
@@ -1826,6 +1914,9 @@ void seastar::sim::internal::start_preempt_countdown() noexcept {
             state().virtual_ns.fetch_add(checks * global_config.preempt_check_cost.count(), std::memory_order_relaxed);
         }
         countdown = started_at = decide_preempt_countdown();
+    } else if (active()) {
+        // Chaos mode: decided preemptions on top of the task quota timer.
+        seastar::internal::sim_preempt_countdown() = decide_preempt_countdown();
     }
 #endif
 }
