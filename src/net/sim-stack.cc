@@ -172,10 +172,8 @@ struct conn_entry {
     sim_addr addr[2];
     // Side i let go of the connection (its socket was destroyed).
     uint32_t released[2];
-    // Node of each side, for partitions.
+    // Node of each side.
     uint32_t node[2];
-    // Reset by the nemesis: reads end, writes fail.
-    uint32_t reset;
     // ring[i] is written by side i.
     ring rings[2];
 };
@@ -250,10 +248,6 @@ public:
         bool did = false;
         // Next deadline is recomputed by the waiters (see wait_until()).
         sim::internal::net_deadline() = sim::internal::pacer::no_deadline;
-        uint64_t choice;
-        while (sim::internal::take_connection_reset(choice)) {
-            reset_connection(choice);
-        }
         for (auto it = _pending.begin(); it != _pending.end();) {
             if ((*it)()) {
                 it = _pending.erase(it);
@@ -300,15 +294,6 @@ public:
             return temporary_buffer<char>();
         }
         auto& c = net().conns[_conn];
-        if (c.reset) {
-            _eof = true;
-            return temporary_buffer<char>();
-        }
-        if (sim::internal::link_blocked(c.node[0], c.node[1])) {
-            // Held back by a partition until it heals.
-            wait_until(sim::internal::partition_heal_time());
-            return std::nullopt;
-        }
         auto& r = c.rings[1 - _side];
         auto h = r.peek();
         if (!h) {
@@ -386,7 +371,7 @@ public:
     }
 
     virtual future<> put(std::span<temporary_buffer<char>> data) override {
-        if (net().conns[_conn].released[1 - _side] || net().conns[_conn].reset) {
+        if (net().conns[_conn].released[1 - _side]) {
             return make_exception_future<>(std::system_error(EPIPE, std::system_category()));
         }
         // Keep the buffers alive until they are written.
@@ -506,61 +491,6 @@ public:
     }
 };
 
-void reset_connection(uint64_t choice) {
-    auto& st = net();
-    unsigned count = 0;
-    for (auto& c : st.conns) {
-        count += c.in_use && !c.reset;
-    }
-    if (count == 0) {
-        return;
-    }
-    auto k = choice % count;
-    for (auto& c : st.conns) {
-        if (c.in_use && !c.reset && k-- == 0) {
-            c.reset = 1;
-            simnet_logger.info("nemesis: reset connection {} -> {}", from_sim(c.addr[0]), from_sim(c.addr[1]));
-            sim::internal::pacer::wake_slot(c.slot[0], sim::internal::pacer::no_deadline);
-            sim::internal::pacer::wake_slot(c.slot[1], sim::internal::pacer::no_deadline);
-            return;
-        }
-    }
-}
-
-// A crashed node's listeners vanish and its connections are reset (the
-// peers see them close); its own ends count as released, so a connection
-// is freed once the peer lets go too.  Called with the pacer state locked:
-// no pacer calls here.
-void node_crashed(unsigned crashed) noexcept {
-    auto& st = net();
-    for (auto& l : st.listeners) {
-        if (l.in_use && l.node == crashed) {
-            std::memset(&l, 0, sizeof(l));
-        }
-    }
-    for (auto& c : st.conns) {
-        if (!c.in_use) {
-            continue;
-        }
-        for (unsigned side = 0; side < 2; ++side) {
-            if (c.node[side] == crashed) {
-                c.reset = 1;
-                c.released[side] = 1;
-            }
-        }
-        if (c.released[0] && c.released[1]) {
-            std::memset(static_cast<void*>(&c), 0, sizeof(c) - sizeof(c.rings));
-            c.rings[0].head = c.rings[0].tail = c.rings[1].head = c.rings[1].tail = 0;
-            c.rings[0].last_deliver_at = c.rings[1].last_deliver_at = 0;
-        }
-    }
-}
-
-[[maybe_unused]] const bool node_crashed_registered = [] {
-    sim::internal::on_node_crash = node_crashed;
-    return true;
-}();
-
 // --- listening and connecting --------------------------------------------
 
 sim_addr node_address(unsigned n) {
@@ -598,10 +528,6 @@ public:
             return std::nullopt;
         }
         auto conn = l.queue[i] - 1;
-        if (sim::internal::link_blocked(net().conns[conn].node[0], l.node)) {
-            wait_until(sim::internal::partition_heal_time());
-            return std::nullopt;
-        }
         ++l.q_head;
         auto& c = net().conns[conn];
         return accept_result{connected_socket(std::make_unique<sim_connected_socket_impl>(conn, 1)), from_sim(c.addr[0])};
@@ -662,13 +588,6 @@ future<connected_socket> do_connect(socket_address sa, socket_address local) {
     }
     if (candidates.empty()) {
         return make_exception_future<connected_socket>(std::system_error(ECONNREFUSED, std::system_category()));
-    }
-    if (sim::internal::link_blocked(node(), st.listeners[candidates[0]].node)) {
-        // Across a partition the handshake goes unanswered: fail after a
-        // while, not at once (callers retry, and must not spin).
-        return seastar::sleep(std::chrono::milliseconds(500)).then([] {
-            return make_exception_future<connected_socket>(std::system_error(ETIMEDOUT, std::system_category()));
-        });
     }
     unsigned conn = max_conns;
     for (unsigned i = 0; i < max_conns; ++i) {

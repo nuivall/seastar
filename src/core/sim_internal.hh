@@ -45,8 +45,6 @@ struct config {
     /// delivery, timer jitter).  0 still runs deterministically, with the
     /// least perturbation.
     double chaos = 0.5;
-    /// Probability that a fault point fires, in [0, 1].
-    double fault_probability = 0;
     /// Upper bound of the delay added to an armed timer.
     std::chrono::microseconds max_timer_jitter{20000};
     /// If not empty, every decision is logged to <decision_log>.<shard>
@@ -170,15 +168,7 @@ void finish_shard() noexcept;
 /// Deterministic mode: virtual storage I/O latency of the next request.
 std::chrono::nanoseconds io_latency() noexcept;
 
-/// Deterministic mode: whether the fault plan fails the next storage I/O
-/// (disk_error, disk_full): the errno to fail it with, or 0.
-int storage_fault(bool write) noexcept;
-
 namespace internal {
-
-/// Deterministic mode: this node's wall clock offset, per the fault plan
-/// (clock_skew_ms).
-int64_t clock_skew_ns() noexcept;
 
 /// Deterministic mode: moves virtual time forward to `t`.
 void advance_virtual_time(int64_t t) noexcept;
@@ -197,18 +187,6 @@ void account_throw() noexcept;
 /// that ran.
 void account_task() noexcept;
 
-/// Simulated cluster faults (the nemesis, see sim.cc): whether traffic
-/// between two nodes is cut off by a partition, when the partition heals,
-/// and whether a connection reset is pending (if so, `choice` decides
-/// which connection).  Only for the slot holding the turn.
-bool link_blocked(unsigned node_a, unsigned node_b) noexcept;
-
-/// Set by the simulated network: forgets a crashed node's listeners and
-/// resets its connections.  Called with the pacer state locked, by the
-/// crashing node's slot holding the turn; must not call into the pacer.
-extern void (*on_node_crash)(unsigned node) noexcept;
-int64_t partition_heal_time() noexcept;
-bool take_connection_reset(uint64_t& choice) noexcept;
 
 /// Deterministic mode: this shard's slot in the simulation (node * shards
 /// + shard).

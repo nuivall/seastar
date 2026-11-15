@@ -71,9 +71,6 @@ namespace {
 
 config global_config;
 
-// Restarts of this node so far, in a simulated cluster with crashes.
-unsigned incarnation = 0;
-
 uint64_t splitmix64(uint64_t& x) noexcept {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -155,8 +152,7 @@ public:
         uint64_t base = global_config.seed;
         for (size_t i = 0; i < stream_count; ++i) {
             uint64_t x = base ^ (uint64_t(shard) << 32) ^ (uint64_t(i) << 56)
-                    ^ (uint64_t(global_config.node) * 0x9e3779b97f4a7c15ULL)
-                    ^ (uint64_t(incarnation) * 0xd1b54a32d192ed03ULL);
+                    ^ (uint64_t(global_config.node) * 0x9e3779b97f4a7c15ULL);
             _gens.emplace_back(splitmix64(x));
         }
         for (auto& o : global_config.overrides) {
@@ -165,9 +161,7 @@ public:
             }
         }
         if (!global_config.decision_log.empty()) {
-            // A restarted node (see maybe_crash()) logs to new files.
-            auto name = global_config.decision_log + "." + std::to_string(shard)
-                    + (incarnation ? "." + std::to_string(incarnation) : "");
+            auto name = global_config.decision_log + "." + std::to_string(shard);
             _log = std::fopen(name.c_str(), "wb");
             if (!_log) {
                 sim_logger.error("cannot open decision log {} for writing", name);
@@ -236,7 +230,7 @@ public:
 thread_local std::unique_ptr<shard_source> local_source;
 
 // The sources of this process's shards, for a node that exits at once
-// (crash_or_stop()) while its other shards are parked.
+// (maybe_stop()) while its other shards are parked.
 constexpr unsigned max_local_shards = 256;
 std::array<std::atomic<shard_source*>, max_local_shards> process_sources{};
 
@@ -316,7 +310,6 @@ void write_repro_header() {
         std::fprintf(f, "address %s\n", global_config.address.c_str());
     }
     std::fprintf(f, "chaos %a\n", global_config.chaos);
-    std::fprintf(f, "fault-probability %a\n", global_config.fault_probability);
     std::fprintf(f, "max-timer-jitter-us %ld\n", long(global_config.max_timer_jitter.count()));
     std::fprintf(f, "max-io-latency-us %ld\n", long(global_config.max_io_latency.count()));
     std::fprintf(f, "clock-read-cost-ns %ld\n", long(global_config.clock_read_cost.count()));
@@ -373,10 +366,10 @@ config load_repro(const std::string& path) {
             ls >> cfg.nodes;
         } else if (key == "address") {
             ls >> cfg.address;
-        } else if (key == "chaos" || key == "fault-probability") {
+        } else if (key == "chaos") {
             std::string v;
             ls >> v;
-            (key == "chaos" ? cfg.chaos : cfg.fault_probability) = std::strtod(v.c_str(), nullptr);
+            cfg.chaos = std::strtod(v.c_str(), nullptr);
         } else if (key == "max-timer-jitter-us") {
             long v;
             ls >> v;
@@ -453,9 +446,6 @@ void configure(config cfg) {
         backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : backtrace_from;
     }
     internal::current_mode = global_config.mode;
-    if (deterministic()) {
-        global_config.start_time_ns += internal::clock_skew_ns();
-    }
     if (active()) {
         map_cluster_state();
         // exit() does not reach the _exit() above (libc calls the system
@@ -470,8 +460,7 @@ void configure(config cfg) {
         write_repro_header();
     }
     if (active()) {
-        sim_logger.info("decision source active: seed={} chaos={} fault_probability={}",
-                global_config.seed, global_config.chaos, global_config.fault_probability);
+        sim_logger.info("decision source active: seed={} chaos={}", global_config.seed, global_config.chaos);
     }
 }
 
@@ -764,34 +753,10 @@ struct cluster_state {
     // 0 until the first process maps the state.
     std::atomic<int64_t> virtual_ns{0};
     slot_state slots[max_slots] = {};
-    // Nemesis (see nemesis_tick()): virtual time of the next tick (0 before
-    // the first), the node cut off from the others (-1 for none) and when
-    // the partition heals, and connection resets requested of the
-    // simulated network.
-    int64_t nemesis_next_ns = 0;
-    // Node + 1 cut off from the others, 0 for none (the state starts zeroed).
-    int32_t isolated = 0;
-    int64_t heal_at = 0;
-    uint32_t resets_pending = 0;
-    uint64_t reset_choice = 0;
-    // Node + 1 whose next storage I/O (write, for ENOSPC) fails with
-    // disk_fault_errno; 0 if none.
-    int32_t disk_fault_node = 0;
-    int32_t disk_fault_errno = 0;
-    // Node + 1 whose disk the plan's disk faults hit (one per run, so that
-    // a failing disk does not take a quorum down); 0 until the first.
-    int32_t disk_victim = 0;
     // Branching (see maybe_branch()): the salt, and how many times it was
     // set (at most once).
     uint64_t branch_salt = 0;
     std::atomic<uint32_t> branch_epoch{0};
-    // Node + 1 to crash at its next turn; node + 1 down until it has
-    // restarted, and the virtual time at which it does; restarts so far
-    // per node (mixed into the seeds of each incarnation).
-    int32_t crash_pending = 0;
-    int32_t down = 0;
-    int64_t restart_at = 0;
-    uint32_t incarnation[256] = {};
     // Set when a node started with --sim-ends-cluster exited: every other
     // node exits at its next turn.
     int32_t stopping = 0;
@@ -884,20 +849,6 @@ void map_cluster_state() {
     // Nodes start one after another, so that their startups (which read
     // the shared clock) do not interleave in real time.
     auto& st = state();
-    if (st.down == int32_t(global_config.node) + 1) {
-        // A restart after a crash: wait until the rest of the cluster has
-        // reached the restart time and stopped (turn -2), so this startup
-        // does not run concurrently with it.
-        while (true) {
-            auto seq = st.turn_seq.load(std::memory_order_acquire);
-            if (st.turn.load(std::memory_order_relaxed) == -2) {
-                break;
-            }
-            ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&st.turn_seq), FUTEX_WAIT, seq, nullptr, nullptr, 0);
-        }
-        incarnation = st.incarnation[global_config.node];
-        return;
-    }
     auto& next = state().startup_next_node;
     while (true) {
         auto n = next.load(std::memory_order_acquire);
@@ -936,28 +887,6 @@ uint64_t next_log_seq() noexcept {
     return state().log_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
-}
-
-void (*internal::on_node_crash)(unsigned node) noexcept = nullptr;
-
-bool internal::link_blocked(unsigned a, unsigned b) noexcept {
-    auto iso = state().isolated;
-    return a != b && iso > 0 && (unsigned(iso - 1) == a || unsigned(iso - 1) == b);
-}
-
-int64_t internal::partition_heal_time() noexcept {
-    return state().isolated > 0 ? state().heal_at : pacer::no_deadline;
-}
-
-bool internal::take_connection_reset(uint64_t& choice) noexcept {
-    auto& st = state();
-    if (st.resets_pending == 0) {
-        return false;
-    }
-    --st.resets_pending;
-    choice = st.reset_choice;
-    sim_logger.info("nemesis: resetting a connection");
-    return true;
 }
 
 void internal::account_task() noexcept {
@@ -1363,21 +1292,6 @@ void notify(cluster_state& st) noexcept {
     futex(&st.turn_seq, FUTEX_WAKE, INT32_MAX);
 }
 
-void nemesis_tick(cluster_state& st, int64_t now) noexcept;
-int64_t nemesis_deadline(cluster_state& st) noexcept;
-
-// Once virtual time reaches the restart of a crashed node, nothing runs
-// until the node has come back (pacer::start()), so the real time its
-// relaunch takes does not show in the run.  Turn -2: waiting for it.
-bool wait_for_restart(cluster_state& st, int64_t now) noexcept {
-    if (st.down > 0 && now >= st.restart_at) {
-        st.turn.store(-2, std::memory_order_relaxed);
-        notify(st);
-        return true;
-    }
-    return false;
-}
-
 // Picks the next slot to run.  Runnable slots are those running and not
 // parked (or parked but woken).  If none is runnable, time jumps to the
 // earliest deadline and the slots parked until then become runnable.
@@ -1443,10 +1357,6 @@ void pick_next(cluster_state& st) noexcept {
     // little), so parked slots whose deadline passed become runnable.
     auto now = st.virtual_ns.load(std::memory_order_relaxed);
     maybe_branch(st, now);
-    nemesis_tick(st, now);
-    if (wait_for_restart(st, now)) {
-        return;
-    }
     for (unsigned s = 0; s < n; ++s) {
         if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
             st.slots[s].woken = true;
@@ -1463,12 +1373,6 @@ void pick_next(cluster_state& st) noexcept {
                 earliest = std::min(earliest, st.slots[s].parked);
             }
         }
-        // Nemesis events are deadlines too: a partition heal must wake the
-        // slots waiting for data held back by it.
-        earliest = std::min(earliest, nemesis_deadline(st));
-        if (st.down > 0) {
-            earliest = std::min(earliest, st.restart_at);
-        }
         if (earliest == pacer::no_deadline) {
             // Every slot waits for something outside the simulation (a
             // real socket, a signal); let them all wait for real.
@@ -1478,10 +1382,6 @@ void pick_next(cluster_state& st) noexcept {
         }
         advance_virtual_time(earliest);
         now = st.virtual_ns.load(std::memory_order_relaxed);
-        nemesis_tick(st, now);
-        if (wait_for_restart(st, now)) {
-            return;
-        }
         for (unsigned s = 0; s < n; ++s) {
             if (st.slots[s].running && st.slots[s].parked >= 0 && st.slots[s].parked <= now) {
                 st.slots[s].woken = true;
@@ -1491,9 +1391,10 @@ void pick_next(cluster_state& st) noexcept {
             count += runnable(s);
         }
         if (count == 0) {
-            // Only the nemesis acted; jump on.  (Each tick moves its next
-            // event forward, so this ends.)
-            pick_next(st);
+            // Cannot happen (the earliest deadline's slot is due), but
+            // never spin: let the slots wait for real.
+            st.turn.store(-1, std::memory_order_relaxed);
+            notify(st);
             return;
         }
     }
@@ -1509,228 +1410,12 @@ void pick_next(cluster_state& st) noexcept {
     notify(st);
 }
 
-// ---- Nemesis ---------------------------------------------------------------
-//
-// Faults injected into a simulated cluster at decided virtual times.  The
-// decisions are taken by whichever slot runs pick_next() when a tick is due
-// -- a deterministic choice -- from its nemesis stream.  Settings come from
-// the file named by SEASTAR_SIM_NEMESIS (key=value lines), which the
-// conductor writes for every node.
-
-struct nemesis_config {
-    bool enabled = false;
-    int64_t interval_ns = 1'000'000'000;
-    double partition = 0;           // chance per tick to cut a node off
-    int64_t partition_min_ns = 100'000'000;
-    int64_t partition_max_ns = 10'000'000'000;
-    double reset = 0;               // chance per tick to reset a connection
-    double crash = 0;               // chance per tick to crash a node
-    int64_t down_min_ns = 100'000'000;
-    int64_t down_max_ns = 10'000'000'000;
-    // Nodes the nemesis cuts off and crashes: those below this number (0:
-    // all), e.g. the servers, not the client driving the workload.
-    unsigned targets = 0;
-    // No faults before this virtual time from the start, e.g. until the
-    // cluster has formed (a node that crashes while joining may not be
-    // allowed back).
-    int64_t start_ns = 0;
-    // Fault points of the application (e.g. Scylla's error injections) and
-    // the chance that each fires when reached: "faults=name[:p];...", p
-    // defaulting to fault_probability.
-    std::map<std::string, double, std::less<>> points;
-    double point_probability = 0.01;
-    // Chance per tick that the next storage I/O of a target node fails
-    // with EIO, and that its next write fails with ENOSPC; the same node in
-    // a run.
-    double disk_error = 0;
-    double disk_full = 0;
-    // Each node's wall clock is off by up to this much (decided from the
-    // seed and the node), in either direction.
-    int64_t clock_skew_ns = 0;
-};
-
-nemesis_config& nemesis() noexcept {
-    static nemesis_config cfg = [] {
-        nemesis_config c;
-        auto path = ::getenv("SEASTAR_SIM_NEMESIS");
-        if (!path) {
-            return c;
-        }
-        std::ifstream in(path);
-        std::string line;
-        while (std::getline(in, line)) {
-            auto eq = line.find('=');
-            if (eq == std::string::npos || line[0] == '#') {
-                continue;
-            }
-            auto k = line.substr(0, eq);
-            auto v = std::strtod(line.c_str() + eq + 1, nullptr);
-            if (k == "faults") {
-                std::istringstream items(line.substr(eq + 1));
-                std::string item;
-                while (std::getline(items, item, ';')) {
-                    auto colon = item.find(':');
-                    if (!item.empty()) {
-                        c.points[item.substr(0, colon)] = colon == std::string::npos ? -1 : std::strtod(item.c_str() + colon + 1, nullptr);
-                    }
-                }
-            } else if (k == "clock_skew_ms") {
-                c.clock_skew_ns = int64_t(v * 1e6);
-            } else if (k == "disk_error") {
-                c.disk_error = v;
-            } else if (k == "disk_full") {
-                c.disk_full = v;
-            } else if (k == "fault_probability") {
-                c.point_probability = v;
-            } else if (k == "interval_ms") {
-                c.interval_ns = int64_t(v * 1e6);
-            } else if (k == "partition") {
-                c.partition = v;
-            } else if (k == "partition_min_ms") {
-                c.partition_min_ns = int64_t(v * 1e6);
-            } else if (k == "partition_max_ms") {
-                c.partition_max_ns = int64_t(v * 1e6);
-            } else if (k == "reset") {
-                c.reset = v;
-            } else if (k == "crash") {
-                c.crash = v;
-            } else if (k == "down_min_ms") {
-                c.down_min_ns = int64_t(v * 1e6);
-            } else if (k == "down_max_ms") {
-                c.down_max_ns = int64_t(v * 1e6);
-            } else if (k == "targets") {
-                c.targets = unsigned(v);
-            } else if (k == "start_ms") {
-                c.start_ns = int64_t(v * 1e6);
-            }
-        }
-        c.enabled = c.partition > 0 || c.reset > 0 || c.crash > 0 || c.disk_error > 0 || c.disk_full > 0;
-        for (auto& [name, p] : c.points) {
-            if (p < 0) {
-                p = c.point_probability;
-            }
-        }
-        return c;
-    }();
-    return cfg;
-}
-
-
 void wake_all(cluster_state& st) noexcept {
     for (unsigned s = 0; s < st.expected; ++s) {
         if (st.slots[s].running && st.slots[s].parked >= 0) {
             st.slots[s].woken = true;
         }
     }
-}
-
-// Runs the nemesis ticks due by now.  Called with the state locked by the
-// slot picking the next turn.
-// Nodes with a running slot.
-unsigned live_nodes(cluster_state& st) noexcept {
-    unsigned live = 0;
-    auto shards = st.expected / std::max(global_config.nodes, 1u);
-    for (unsigned node = 0; node < global_config.nodes; ++node) {
-        if (st.down == int32_t(node) + 1) {
-            // Crashed, and will be back.
-            ++live;
-            continue;
-        }
-        for (unsigned sh = 0; sh < shards; ++sh) {
-            if (st.slots[node * shards + sh].running) {
-                ++live;
-                break;
-            }
-        }
-    }
-    return live;
-}
-
-void nemesis_tick(cluster_state& st, int64_t now) noexcept {
-    auto& n = nemesis();
-    if (!n.enabled || global_config.nodes < 2) {
-        return;
-    }
-    if (live_nodes(st) < 2) {
-        // Nothing left to partition; heal and stop, so a cluster that is
-        // shutting down does not tick on forever.
-        if (st.isolated > 0) {
-            st.isolated = 0;
-            wake_all(st);
-        }
-        st.nemesis_next_ns = INT64_MAX;
-        return;
-    }
-    if (st.nemesis_next_ns == 0) {
-        st.nemesis_next_ns = std::max(now, virtual_epoch + n.start_ns) + n.interval_ns;
-    }
-    if (st.isolated > 0 && now >= st.heal_at) {
-        sim_logger.info("nemesis: partition of node {} heals", st.isolated - 1);
-        st.isolated = 0;
-        wake_all(st);
-    }
-    while (now >= st.nemesis_next_ns) {
-        st.nemesis_next_ns += n.interval_ns;
-        auto targets = n.targets ? std::min(n.targets, global_config.nodes) : global_config.nodes;
-        if (st.isolated == 0 && chance(stream::nemesis, n.partition)) {
-            st.isolated = int32_t(decide(stream::nemesis, targets)) + 1;
-            auto lo = std::log(double(n.partition_min_ns)), hi = std::log(double(std::max(n.partition_max_ns, n.partition_min_ns)));
-            auto d = int64_t(std::exp(lo + unit(next(stream::nemesis)) * (hi - lo)));
-            st.heal_at = now + d;
-            sim_logger.info("nemesis: node {} is cut off from the others for {}ms", st.isolated - 1, d / 1'000'000);
-            wake_all(st);
-        }
-        if (st.disk_fault_node == 0 && chance(stream::nemesis, n.disk_error + n.disk_full)) {
-            if (st.disk_victim == 0) {
-                st.disk_victim = int32_t(decide(stream::nemesis, targets)) + 1;
-            }
-            st.disk_fault_node = st.disk_victim;
-            st.disk_fault_errno = chance(stream::nemesis, n.disk_full / (n.disk_error + n.disk_full)) ? ENOSPC : EIO;
-            sim_logger.info("nemesis: the next storage {} of node {} will fail with {}",
-                    st.disk_fault_errno == ENOSPC ? "write" : "I/O", st.disk_fault_node - 1,
-                    st.disk_fault_errno == ENOSPC ? "ENOSPC" : "EIO");
-        }
-        if (chance(stream::nemesis, n.reset)) {
-            ++st.resets_pending;
-            st.reset_choice = next(stream::nemesis);
-            wake_all(st);
-        }
-        if (st.crash_pending == 0 && st.down == 0 && chance(stream::nemesis, n.crash)) {
-            auto shards = st.expected / global_config.nodes;
-            std::vector<unsigned> live;
-            for (unsigned node = 0; node < targets; ++node) {
-                if (st.slots[node * shards].running) {
-                    live.push_back(node);
-                }
-            }
-            if (live.size() >= 2) {
-                auto node = live[decide(stream::nemesis, live.size())];
-                auto lo = std::log(double(n.down_min_ns)), hi = std::log(double(std::max(n.down_max_ns, n.down_min_ns)));
-                auto d = int64_t(std::exp(lo + unit(next(stream::nemesis)) * (hi - lo)));
-                st.crash_pending = int32_t(node) + 1;
-                st.restart_at = now + d;
-                sim_logger.info("nemesis: node {} will crash, and restart after {}ms", node, d / 1'000'000);
-                // Run it soon, so the crash happens now.
-                for (unsigned sh = 0; sh < shards; ++sh) {
-                    if (st.slots[node * shards + sh].parked >= 0) {
-                        st.slots[node * shards + sh].woken = 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Earliest nemesis event, for time jumps.
-int64_t nemesis_deadline(cluster_state& st) noexcept {
-    if (!nemesis().enabled || global_config.nodes < 2) {
-        return pacer::no_deadline;
-    }
-    auto d = (st.nemesis_next_ns && st.nemesis_next_ns != INT64_MAX) ? st.nemesis_next_ns : pacer::no_deadline;
-    if (st.isolated > 0) {
-        d = std::min(d, st.heal_at);
-    }
-    return d;
 }
 
 // Called and returns with the state locked.
@@ -1759,15 +1444,12 @@ void wait_turn(cluster_state& st, unsigned slot) noexcept {
 }
 
 // Called with the state locked by a slot that just got the turn: if the
-// nemesis decided to crash this node, crash it now, as abruptly as kill -9;
-// if the cluster is stopping, exit the same way, but for good.  Either way
-// the shards' summaries at this point -- where the other shards of the
-// node are parked -- are checked and recorded, so replays of a crashed
-// incarnation or a stopped node are verified too.
-void maybe_crash(cluster_state& st) noexcept {
+// cluster is stopping, exit as abruptly as kill -9.  The shards' summaries
+// at this point -- where the other shards of the node are parked -- are
+// checked and recorded, so replays of a stopped node are verified too.
+void maybe_stop(cluster_state& st) noexcept {
     auto node = global_config.node;
-    bool crash = st.crash_pending == int32_t(node) + 1;
-    if (!crash && (!st.stopping || global_config.ends_cluster)) {
+    if (!st.stopping || global_config.ends_cluster) {
         return;
     }
     auto shards = this_smp_shard_count();
@@ -1777,18 +1459,7 @@ void maybe_crash(cluster_state& st) noexcept {
         sl.parked = -1;
         sl.woken = 0;
     }
-    if (crash) {
-        st.started -= shards;
-        st.crash_pending = 0;
-        st.down = int32_t(node) + 1;
-        ++st.incarnation[node];
-        sim_logger.info("nemesis: node {} crashes", node);
-        if (on_node_crash) {
-            on_node_crash(node);
-        }
-    } else {
-        sim_logger.info("node {} stops with the cluster", node);
-    }
+    sim_logger.info("node {} stops with the cluster", node);
     for (unsigned sh = 0; sh < shards && sh < max_local_shards; ++sh) {
         auto src = process_sources[sh].load(std::memory_order_acquire);
         check_and_record(sh, src ? src->get_summary() : summary{});
@@ -1797,7 +1468,7 @@ void maybe_crash(cluster_state& st) noexcept {
     wake_all(st);
     pick_next(st);
     unlock(st);
-    ::_exit(crash ? 77 : 0);
+    ::_exit(0);
 }
 
 void startup_sequencer::init(unsigned shards) noexcept {
@@ -1842,18 +1513,13 @@ void pacer::start(unsigned shard) noexcept {
     }
     st.slots[slot].running = 1;
     st.slots[slot].parked = -1;
-    bool restarting = st.down == int32_t(global_config.node) + 1;
     // This node's startup is over once all its shards got here; let the
     // next node start (see map_cluster_state()).
-    if (++local_started() == this_smp_shard_count() && !restarting) {
+    if (++local_started() == this_smp_shard_count()) {
         st.startup_next_node.fetch_add(1, std::memory_order_release);
         futex(&st.startup_next_node, FUTEX_WAKE, INT32_MAX);
     }
     if (++st.started == st.expected) {
-        if (restarting) {
-            sim_logger.info("nemesis: node {} is back", global_config.node);
-            st.down = 0;
-        }
         pick_next(st);
     }
     unlock(st);
@@ -1871,7 +1537,7 @@ void pacer::yield(unsigned shard) noexcept {
     locked g(st);
     pick_next(st);
     wait_turn(st, my_slot(shard));
-    maybe_crash(st);
+    maybe_stop(st);
 }
 
 bool pacer::park(unsigned shard, int64_t deadline) noexcept {
@@ -1890,7 +1556,7 @@ bool pacer::park(unsigned shard, int64_t deadline) noexcept {
     wait_turn(st, slot);
     st.slots[slot].parked = -1;
     st.slots[slot].woken = 0;
-    maybe_crash(st);
+    maybe_stop(st);
     return true;
 }
 
@@ -2039,71 +1705,6 @@ void seastar::sim::internal::start_preempt_countdown() noexcept {
         seastar::internal::sim_preempt_countdown() = decide_preempt_countdown();
     }
 #endif
-}
-
-namespace seastar::sim {
-
-bool fault(std::string_view name) noexcept {
-    if (!active()) {
-        return false;
-    }
-    // The fault plan's chance for this point, else the global one.
-    auto& plan = internal::nemesis();
-    auto it = plan.points.find(name);
-    double p = it != plan.points.end() ? it->second : global_config.fault_probability;
-    if (p <= 0) {
-        return false;
-    }
-    // Like the other faults, none before the plan's start time.
-    if (deterministic() && virtual_now() < virtual_epoch + plan.start_ns) {
-        return false;
-    }
-    bool fire = chance(stream::fault, p);
-    if (fire) {
-        sim_logger.info("nemesis: fault point {} fires", name);
-    }
-    return fire;
-}
-
-int storage_fault(bool write) noexcept {
-    // Armed by a nemesis tick (see the disk_error and disk_full plan keys).
-    auto& st = state();
-    if (!deterministic() || st.disk_fault_node != int32_t(global_config.node) + 1
-            || (st.disk_fault_errno == ENOSPC && !write)) {
-        return 0;
-    }
-    auto err = st.disk_fault_errno;
-    st.disk_fault_node = 0;
-    sim_logger.info("nemesis: disk {}, a {} fails with {}", err == ENOSPC ? "full" : "error",
-            write ? "write" : "read", err == ENOSPC ? "ENOSPC" : "EIO");
-    return err;
-}
-
-std::vector<std::string> fault_points() {
-    std::vector<std::string> names;
-    for (auto& [name, p] : internal::nemesis().points) {
-        names.push_back(name);
-    }
-    return names;
-}
-
-}
-
-namespace seastar::sim::internal {
-
-int64_t clock_skew_ns() noexcept {
-    auto max = nemesis().clock_skew_ns;
-    if (max <= 0) {
-        return 0;
-    }
-    // From the seed and the node, so every incarnation of a node has the
-    // same skew, and no decision is taken.
-    uint64_t x = global_config.seed ^ (uint64_t(global_config.node + 1) * 0x9e3779b97f4a7c15ull);
-    auto skew = int64_t(splitmix64(x) % uint64_t(2 * max + 1)) - max;
-    sim_logger.info("nemesis: the wall clock of node {} is off by {}us", global_config.node, skew / 1000);
-    return skew;
-}
-
 }
 
 // Edge coverage, for feedback-guided exploration (configure.py

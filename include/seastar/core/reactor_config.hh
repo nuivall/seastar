@@ -227,8 +227,6 @@ struct reactor_options : public program_options::option_group {
     /// Chaos level: scales the perturbation probabilities, in [0, 1].
     /// Default: 0.5.
     program_options::value<double> sim_chaos;
-    /// Probability that a fault point fires, in [0, 1].  Default: 0.
-    program_options::value<double> sim_fault_probability;
     /// Upper bound of the delay added to an armed timer, in microseconds.
     /// Default: 20000.
     program_options::value<unsigned> sim_max_timer_jitter_us;

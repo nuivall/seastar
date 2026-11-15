@@ -22,16 +22,13 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
-#include <string_view>
-#include <vector>
 
 /// \file
 /// Seeded decision source for exploratory testing.
 ///
 /// Every nondeterministic choice the runtime makes for testing purposes
 /// (task order, preemption points, cross-shard and I/O delivery, timer
-/// jitter, fault injection) is taken from a per-shard decision source.
+/// jitter) is taken from a per-shard decision source.
 /// The decisions follow from a seed.  A run is reproduced by a repro file
 /// (--sim-repro-out / --sim-repro), which holds the seed and parameters of
 /// the run, the build it ran on, the decision count and hash each shard
@@ -54,7 +51,7 @@ enum class mode : uint8_t {
     deterministic,
     /// Real time, real I/O, real network and threads, but the chaos
     /// perturbations (task order, extra preemptions, cross-shard and I/O
-    /// delivery, timer jitter, fault points) are decisions from the seed:
+    /// delivery, timer jitter, stalls, slow network) are decisions from the seed:
     /// for programs that talk to the outside world, e.g. nodes driven by
     /// a test over TCP.  Runs are not reproducible, but the seed is
     /// recorded, so a failure can be retried under the same perturbations.
@@ -69,11 +66,11 @@ enum class stream : uint8_t {
     smp,        ///< deliver cross-shard messages on this poll
     io,         ///< reap I/O completions on this poll
     timers,     ///< extra delay of an armed timer
-    fault,      ///< whether a fault point fires
+    fault,      ///< unused (kept so that stream numbers do not change)
     user,       ///< application-level randomness
     schedule,   ///< deterministic mode: which shard runs next
     net,        ///< sim network: delivery latency
-    nemesis,    ///< simulated cluster: which faults to inject, and when
+    nemesis,    ///< unused (kept so that stream numbers do not change)
     count_,
 };
 
@@ -97,16 +94,6 @@ bool chance(stream s, double probability) noexcept;
 
 /// Returns a raw 64-bit value from the stream.
 uint64_t next(stream s) noexcept;
-
-/// Decides whether the named fault point fires now, with the chance the
-/// fault plan (the nemesis configuration, "faults=") gives it, or else
-/// --sim-fault-probability; never before the plan's start time.  Always
-/// false unless the source is active.  Each firing is logged.
-bool fault(std::string_view name) noexcept;
-
-/// The names of the fault points in the fault plan, for the application to
-/// arm at startup.
-std::vector<std::string> fault_points();
 
 /// Deterministic mode: virtual monotonic time in nanoseconds.
 int64_t virtual_now() noexcept;

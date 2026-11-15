@@ -4219,7 +4219,6 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , sim_mode(*this, "sim-mode", "off", "exploratory testing: decision source mode (off, deterministic, chaos)")
     , sim_seed(*this, "sim-seed", {}, "seed of the decision source (default: random)")
     , sim_chaos(*this, "sim-chaos", 0.5, "deterministic mode: chaos level, scales the perturbation probabilities, in [0, 1]")
-    , sim_fault_probability(*this, "sim-fault-probability", 0.0, "probability that a fault point fires, in [0, 1]")
     , sim_max_timer_jitter_us(*this, "sim-max-timer-jitter-us", 20000, "upper bound of the delay added to an armed timer")
     , sim_repro(*this, "sim-repro", {}, "reproduce the run described by a repro file (implies --sim-mode deterministic)")
     , sim_repro_out(*this, "sim-repro-out", {}, "write a repro file of this run on exit")
@@ -4567,10 +4566,9 @@ static void configure_sim(const reactor_options& opts) {
 #ifndef SEASTAR_SIM_CLOCK
         throw std::invalid_argument("--sim-repro needs seastar built with Seastar_SIM_CLOCK=ON");
 #endif
-        if (opts.sim_seed || !opts.sim_chaos.defaulted() || !opts.sim_fault_probability.defaulted()
-                || !opts.sim_max_timer_jitter_us.defaulted()) {
+        if (opts.sim_seed || !opts.sim_chaos.defaulted() || !opts.sim_max_timer_jitter_us.defaulted()) {
             throw std::invalid_argument("--sim-repro takes the seed and parameters from the repro file;"
-                    " remove --sim-seed, --sim-chaos, --sim-fault-probability and --sim-max-timer-jitter-us");
+                    " remove --sim-seed, --sim-chaos and --sim-max-timer-jitter-us");
         }
         auto cfg = sim::load_repro(*repro);
         if (opts.sim_cluster) {
@@ -4602,7 +4600,6 @@ static void configure_sim(const reactor_options& opts) {
     }
     cfg.seed = opts.sim_seed ? opts.sim_seed.get_value() : std::random_device{}();
     cfg.chaos = opts.sim_chaos.get_value();
-    cfg.fault_probability = opts.sim_fault_probability.get_value();
     cfg.max_timer_jitter = std::chrono::microseconds(opts.sim_max_timer_jitter_us.get_value());
     if (repro_out) {
         cfg.repro_out = *repro_out;
