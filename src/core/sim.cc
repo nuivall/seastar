@@ -160,8 +160,14 @@ public:
                 _overrides[{uint8_t(o.s), o.index}] = o.value;
             }
         }
-        if (!global_config.decision_log.empty()) {
-            auto name = global_config.decision_log + "." + std::to_string(shard);
+        // SEASTAR_SIM_DECISION_LOG=<dir>: every process of a simulated
+        // cluster logs to <dir>/node-<n>.<shard> (e.g. the client, whose
+        // command line a launcher does not control).
+        auto dir = ::getenv("SEASTAR_SIM_DECISION_LOG");
+        if (!global_config.decision_log.empty() || (dir && deterministic())) {
+            auto name = !global_config.decision_log.empty()
+                    ? global_config.decision_log + "." + std::to_string(shard)
+                    : std::string(dir) + "/node-" + std::to_string(global_config.node) + "." + std::to_string(shard);
             _log = std::fopen(name.c_str(), "wb");
             if (!_log) {
                 sim_logger.error("cannot open decision log {} for writing", name);
