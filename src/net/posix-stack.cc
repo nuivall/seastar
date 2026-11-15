@@ -49,6 +49,9 @@
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
 #include <seastar/util/std-compat.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/sim.hh>
+#include "core/sim_internal.hh"
 
 namespace std {
 
@@ -854,7 +857,13 @@ posix_data_source_impl::get() {
         }
         auto sg_id = internal::scheduling_group_index(current_scheduling_group());
         bytes_received[sg_id] += b.size();
-        return b;
+        // Chaos mode: the network is slow for a while.
+        if (sim::active() && !sim::deterministic()) [[unlikely]] {
+            if (auto delay = sim::net_delay(); delay.count()) {
+                return seastar::sleep(delay).then([b = std::move(b)] () mutable { return std::move(b); });
+            }
+        }
+        return make_ready_future<temporary_buffer<char>>(std::move(b));
     });
 }
 

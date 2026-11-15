@@ -142,6 +142,16 @@ bool should_skip_smp_poll() noexcept;
 bool should_skip_io_poll() noexcept;
 std::chrono::nanoseconds timer_jitter() noexcept;
 
+/// Chaos mode: how long the reactor should block now, to imitate a CPU
+/// starved for a while (a noisy neighbour, a loaded CI host); zero mostly.
+/// Called once per reactor loop iteration: a countdown of iterations,
+/// decided, picks the iteration that stalls.
+std::chrono::nanoseconds chaos_stall() noexcept;
+/// Chaos mode: delay of the data a socket just received (real network):
+/// zero mostly; in a decided run of receives (a slow window), up to
+/// seconds each.
+std::chrono::nanoseconds net_delay() noexcept;
+
 /// Number of decisions taken and a hash of them on this shard; equal
 /// summaries for equal seeds are a cheap determinism check.
 struct summary {

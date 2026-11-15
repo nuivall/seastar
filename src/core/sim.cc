@@ -560,6 +560,61 @@ std::chrono::nanoseconds io_latency() noexcept {
     return std::chrono::nanoseconds(log_uniform(stream::io, 10'000, std::min<int64_t>(max_ns, 100'000)));
 }
 
+namespace {
+
+// Chaos mode: some nodes are slower than others, as on a shared host:
+// about a third stall four times as often.  From the node's seed, so all
+// its shards agree.
+unsigned stall_rate_factor() noexcept {
+    uint64_t z = global_config.seed + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return (z ^ (z >> 31)) % 3 == 0 ? 4 : 1;
+}
+
+thread_local int64_t stall_countdown = -1;
+thread_local int64_t slow_window = 0;
+
+}
+
+std::chrono::nanoseconds chaos_stall() noexcept {
+    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    if (c <= 0) {
+        return {};
+    }
+    if (stall_countdown < 0) {
+        // Loop iterations to the next stall: log-uniform, mean of the order
+        // of a few seconds of a busy reactor at chaos 1 (fewer at lower
+        // chaos), more often on a slow node.
+        int64_t hi = int64_t(4'000'000 / (c * stall_rate_factor()));
+        stall_countdown = log_uniform(stream::schedule, 10'000, std::max<int64_t>(hi, 10'001));
+    }
+    if (stall_countdown-- > 0) {
+        return {};
+    }
+    // 10ms .. 5s x chaos.
+    return std::chrono::nanoseconds(log_uniform(stream::schedule, 10'000'000,
+            std::max<int64_t>(int64_t(5e9 * c), 10'000'000)));
+}
+
+std::chrono::nanoseconds net_delay() noexcept {
+    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    if (c <= 0) {
+        return {};
+    }
+    if (slow_window == 0) {
+        if (!chance(stream::net, 0.01 * c)) {
+            return {};
+        }
+        // A slow window: the next 10 .. 1000 receives are delayed.
+        slow_window = log_uniform(stream::net, 10, 1000);
+    }
+    --slow_window;
+    // 1ms .. 2s x chaos each.
+    return std::chrono::nanoseconds(log_uniform(stream::net, 1'000'000,
+            std::max<int64_t>(int64_t(2e9 * c), 1'000'000)));
+}
+
 summary local_summary() noexcept {
     if (!local_source) {
         return {};

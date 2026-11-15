@@ -3531,10 +3531,19 @@ int reactor::do_run() {
     if (deterministic) {
         sim::internal::pacer::start(_id);
     }
+    // Chaos mode (real time): now and then, block the reactor for a while,
+    // as a starved CPU would.
+    const bool chaos = sim::active() && !deterministic;
     while (true) {
         if (deterministic) [[unlikely]] {
             // Let another shard run one iteration, chosen by decision.
             sim::internal::pacer::yield(_id);
+        } else if (chaos) [[unlikely]] {
+            if (auto stall = sim::chaos_stall(); stall.count()) {
+                seastar_logger.info("sim chaos: the reactor stalls for {}ms",
+                        std::chrono::duration_cast<std::chrono::milliseconds>(stall).count());
+                std::this_thread::sleep_for(stall);
+            }
         }
         _cpu_sched.run_some_tasks();
         if (_stopped) {
