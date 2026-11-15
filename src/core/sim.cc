@@ -2132,9 +2132,24 @@ namespace seastar::sim::internal {
 
 void write_coverage() noexcept {
     static std::atomic<bool> written{false};
-    auto path = ::getenv("SEASTAR_SIM_COVERAGE_OUT");
-    if (!path || !coverage_region_count || written.exchange(true)) {
+    auto out = ::getenv("SEASTAR_SIM_COVERAGE_OUT");
+    if (!out || !coverage_region_count || written.exchange(true)) {
         return;
+    }
+    // "%p" stands for the process id: nodes started by a test harness share
+    // their environment, and each writes a file of its own.
+    char path[4096];
+    {
+        size_t n = 0;
+        for (const char* p = out; *p && n + 24 < sizeof(path); ++p) {
+            if (p[0] == '%' && p[1] == 'p') {
+                n += size_t(std::snprintf(path + n, sizeof(path) - n, "%d", int(::getpid())));
+                ++p;
+            } else {
+                path[n++] = *p;
+            }
+        }
+        path[n] = '\0';
     }
     int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
