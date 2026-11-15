@@ -578,8 +578,18 @@ unsigned stall_rate_factor() noexcept {
     return (z ^ (z >> 31)) % 3 == 0 ? 4 : 1;
 }
 
-thread_local int64_t stall_countdown = -1;
-thread_local int64_t slow_window = 0;
+// Chaos mode schedules its disruptions in real time (steady clock, ns), so
+// that every node gets them at the same density, busy or idle: the time of
+// the next stall; the time of the next slow network window, and the end of
+// the current one.  The intervals and lengths are decided.
+thread_local int64_t next_stall_ns = -1;
+thread_local int64_t next_window_ns = -1;
+thread_local int64_t window_end_ns = 0;
+
+int64_t steady_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 }
 
@@ -619,19 +629,24 @@ std::chrono::nanoseconds chaos_stall() noexcept {
     if (c <= 0) {
         return {};
     }
-    if (stall_countdown < 0) {
-        // Loop iterations to the next stall: log-uniform, mean of the order
-        // of a few seconds of a busy reactor at chaos 1 (fewer at lower
-        // chaos), more often on a slow node.
-        int64_t hi = int64_t(1'000'000 / (c * stall_rate_factor()));
-        stall_countdown = log_uniform(stream::schedule, 10'000, std::max<int64_t>(hi, 10'001));
+    auto now = steady_now_ns();
+    // Every 0.5s .. 10s / chaos (more often on a slow node).
+    auto interval = [&] {
+        return log_uniform(stream::schedule, 500'000'000,
+                std::max<int64_t>(int64_t(10e9 / (c * stall_rate_factor())), 500'000'000));
+    };
+    if (next_stall_ns < 0) {
+        next_stall_ns = now + interval();
     }
-    if (stall_countdown-- > 0) {
+    if (now < next_stall_ns) [[likely]] {
         return {};
     }
-    // 10ms .. 5s x chaos.
-    return std::chrono::nanoseconds(log_uniform(stream::schedule, 10'000'000,
-            std::max<int64_t>(int64_t(5e9 * c), 10'000'000)));
+    // 10ms .. 5s x chaos; the reactor blocks for it, at the first iteration
+    // after its time (an idle reactor: when the next event wakes it, which
+    // it then handles late, as a starved CPU would).
+    auto d = log_uniform(stream::schedule, 10'000'000, std::max<int64_t>(int64_t(5e9 * c), 10'000'000));
+    next_stall_ns = now + d + interval();
+    return std::chrono::nanoseconds(d);
 }
 
 std::chrono::nanoseconds net_delay() noexcept {
@@ -639,20 +654,24 @@ std::chrono::nanoseconds net_delay() noexcept {
     if (c <= 0) {
         return {};
     }
-    if (slow_window <= 0) {
-        if (!chance(stream::net, 0.0005 * c)) {
-            return {};
-        }
-        // A slow window: receives are delayed until a total delay of
-        // 100ms .. 4s x chaos is spent, so a window costs seconds at most.
-        slow_window = log_uniform(stream::net, 100'000'000, std::max<int64_t>(int64_t(4e9 * c), 100'000'000));
-        sim_logger.info("sim chaos: the network is slow for {}ms", slow_window / 1'000'000);
+    auto now = steady_now_ns();
+    if (next_window_ns < 0) {
+        next_window_ns = now + log_uniform(stream::net, 500'000'000, std::max<int64_t>(int64_t(10e9 / c), 500'000'000));
     }
-    // 1ms .. 500ms x chaos each.
-    auto d = std::min(slow_window, log_uniform(stream::net, 1'000'000,
-            std::max<int64_t>(int64_t(5e8 * c), 1'000'000)));
-    slow_window -= d;
-    return std::chrono::nanoseconds(d);
+    if (now >= next_window_ns) {
+        // A slow window of 100ms .. 4s x chaos, every 0.5s .. 10s / chaos.
+        auto len = log_uniform(stream::net, 100'000'000, std::max<int64_t>(int64_t(4e9 * c), 100'000'000));
+        window_end_ns = now + len;
+        next_window_ns = window_end_ns + log_uniform(stream::net, 500'000'000,
+                std::max<int64_t>(int64_t(10e9 / c), 500'000'000));
+        sim_logger.info("sim chaos: the network is slow for {}ms", len / 1'000'000);
+    }
+    if (now >= window_end_ns) [[likely]] {
+        return {};
+    }
+    // Each receive in the window: 1ms .. 500ms x chaos, not past its end.
+    return std::chrono::nanoseconds(std::min(window_end_ns - now, log_uniform(stream::net, 1'000'000,
+            std::max<int64_t>(int64_t(5e8 * c), 1'000'000))));
 }
 
 summary local_summary() noexcept {
