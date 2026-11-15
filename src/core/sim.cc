@@ -135,6 +135,12 @@ uint64_t backtrace_to = 0;
 // (see maybe_branch()).
 std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept;
 
+// Chaos mode: a salt for the generators of every shard, set by
+// poll_chaos_branch() when SEASTAR_SIM_BRANCH_FILE changes (a process
+// restored from a checkpoint, as scripts/determinism/test_branch.py does).
+std::atomic<uint64_t> chaos_salt{0};
+std::atomic<uint32_t> chaos_epoch{0};
+
 class shard_source {
     std::vector<generator> _gens;
     uint32_t _branch_epoch = 0;
@@ -577,7 +583,38 @@ thread_local int64_t slow_window = 0;
 
 }
 
+namespace {
+
+// Chaos mode: now and then (every 2^16 reactor loop iterations of shard 0),
+// reads SEASTAR_SIM_BRANCH_FILE ("salt <n>"), and when it names a new salt,
+// mixes it into the generators of all shards, so that the processes
+// restored from one checkpoint take different decisions from then on.
+void poll_chaos_branch() noexcept {
+    static thread_local uint32_t calls = 0;
+    static const char* path = std::getenv("SEASTAR_SIM_BRANCH_FILE");
+    static uint64_t last = 0;
+    if (!path || this_shard_id() != 0 || (++calls & 0xffff) != 0) [[likely]] {
+        return;
+    }
+    FILE* f = std::fopen(path, "r");
+    if (!f) {
+        return;
+    }
+    unsigned long long salt = 0;
+    int n = std::fscanf(f, "salt %llu", &salt);
+    std::fclose(f);
+    if (n == 1 && salt != last) {
+        last = salt;
+        chaos_salt.store(salt, std::memory_order_relaxed);
+        chaos_epoch.fetch_add(1, std::memory_order_release);
+        sim_logger.info("sim chaos: branch salt {}", salt);
+    }
+}
+
+}
+
 std::chrono::nanoseconds chaos_stall() noexcept {
+    poll_chaos_branch();
     double c = std::clamp(global_config.chaos, 0.0, 1.0);
     if (c <= 0) {
         return {};
@@ -586,7 +623,7 @@ std::chrono::nanoseconds chaos_stall() noexcept {
         // Loop iterations to the next stall: log-uniform, mean of the order
         // of a few seconds of a busy reactor at chaos 1 (fewer at lower
         // chaos), more often on a slow node.
-        int64_t hi = int64_t(4'000'000 / (c * stall_rate_factor()));
+        int64_t hi = int64_t(1'000'000 / (c * stall_rate_factor()));
         stall_countdown = log_uniform(stream::schedule, 10'000, std::max<int64_t>(hi, 10'001));
     }
     if (stall_countdown-- > 0) {
@@ -602,17 +639,20 @@ std::chrono::nanoseconds net_delay() noexcept {
     if (c <= 0) {
         return {};
     }
-    if (slow_window == 0) {
-        if (!chance(stream::net, 0.01 * c)) {
+    if (slow_window <= 0) {
+        if (!chance(stream::net, 0.0005 * c)) {
             return {};
         }
-        // A slow window: the next 10 .. 1000 receives are delayed.
-        slow_window = log_uniform(stream::net, 10, 1000);
+        // A slow window: receives are delayed until a total delay of
+        // 100ms .. 4s x chaos is spent, so a window costs seconds at most.
+        slow_window = log_uniform(stream::net, 100'000'000, std::max<int64_t>(int64_t(4e9 * c), 100'000'000));
+        sim_logger.info("sim chaos: the network is slow for {}ms", slow_window / 1'000'000);
     }
-    --slow_window;
-    // 1ms .. 2s x chaos each.
-    return std::chrono::nanoseconds(log_uniform(stream::net, 1'000'000,
-            std::max<int64_t>(int64_t(2e9 * c), 1'000'000)));
+    // 1ms .. 500ms x chaos each.
+    auto d = std::min(slow_window, log_uniform(stream::net, 1'000'000,
+            std::max<int64_t>(int64_t(5e8 * c), 1'000'000)));
+    slow_window -= d;
+    return std::chrono::nanoseconds(d);
 }
 
 summary local_summary() noexcept {
@@ -756,7 +796,12 @@ cluster_state& state() noexcept {
 
 std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept {
     if (!deterministic()) {
-        return std::nullopt;
+        auto e = chaos_epoch.load(std::memory_order_acquire);
+        if (e == epoch) [[likely]] {
+            return std::nullopt;
+        }
+        epoch = e;
+        return chaos_salt.load(std::memory_order_relaxed);
     }
     auto& st = state();
     auto e = st.branch_epoch.load(std::memory_order_acquire);
