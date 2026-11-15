@@ -124,7 +124,6 @@ void configure(config cfg);
 ///     nodes <n>
 ///     address <ip>               only if given
 ///     chaos <x>
-///     fault-probability <x>
 ///     max-timer-jitter-us <n>
 ///     max-io-latency-us <n>
 ///     clock-read-cost-ns <n>
