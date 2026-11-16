@@ -750,6 +750,7 @@ namespace internal {
 // zero-filled, so all-zero must be a valid initial state.
 constexpr unsigned max_slots = 1024;
 constexpr unsigned max_nodes = 64;
+constexpr unsigned max_branch_points = 8;
 
 struct slot_state {
     uint8_t running;
@@ -774,9 +775,9 @@ struct cluster_state {
     // 0 until the first process maps the state.
     std::atomic<int64_t> virtual_ns{0};
     slot_state slots[max_slots] = {};
-    // Branching (see maybe_branch()): the salt, and how many times it was
-    // set (at most once).
-    uint64_t branch_salt = 0;
+    // Branching (see maybe_branch()): the salt of each branch point taken,
+    // and how many were taken.
+    uint64_t branch_salts[max_branch_points] = {};
     std::atomic<uint32_t> branch_epoch{0};
     // What else the branch changed: the chaos level from the branch point
     // on, if set, and per node, a slow network window it forced (until,
@@ -829,8 +830,15 @@ std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept {
     if (e == epoch) [[likely]] {
         return std::nullopt;
     }
+    // Every salt since the last draw (a shard may draw nothing between two
+    // branch points).
+    uint64_t salt = 0;
+    for (auto k = epoch; k < e && k < internal::max_branch_points; ++k) {
+        uint64_t x = st.branch_salts[k] + k;
+        salt = (salt * 0x9e3779b97f4a7c15ull) ^ splitmix64(x);
+    }
     epoch = e;
-    return st.branch_salt;
+    return salt;
 }
 
 size_t cluster_size = 0;
@@ -1392,14 +1400,33 @@ std::optional<branch_recipe> read_branch_recipe(const char* path) {
 }
 
 void maybe_branch(cluster_state& st, int64_t now) noexcept {
-    static const auto at = [] () -> int64_t {
+    // SEASTAR_SIM_BRANCH_AT_MS may list several points, "t0,t1,...": point
+    // k reads SEASTAR_SIM_BRANCH_FILE, suffixed ".k" for k > 0 (a branch of a
+    // branch: the earlier points' files are there from the start).
+    struct points {
+        int64_t at[internal::max_branch_points];
+        unsigned n = 0;
+    };
+    static const auto pts = [] {
+        points p;
         auto e = std::getenv("SEASTAR_SIM_BRANCH_AT_MS");
-        return e ? virtual_epoch + int64_t(std::strtod(e, nullptr) * 1e6) : -1;
+        while (e && *e && p.n < internal::max_branch_points) {
+            char* end;
+            p.at[p.n++] = virtual_epoch + int64_t(std::strtod(e, &end) * 1e6);
+            e = *end == ',' ? end + 1 : nullptr;
+        }
+        return p;
     }();
-    if (at < 0 || now < at || st.branch_epoch.load(std::memory_order_relaxed)) [[likely]] {
+    auto k = st.branch_epoch.load(std::memory_order_relaxed);
+    if (k >= pts.n || now < pts.at[k]) [[likely]] {
         return;
     }
+    char path_buf[4096];
     const char* path = std::getenv("SEASTAR_SIM_BRANCH_FILE");
+    if (path && k > 0) {
+        std::snprintf(path_buf, sizeof(path_buf), "%s.%u", path, k);
+        path = path_buf;
+    }
     // Waiting allocates nothing (no streams, no strings): a branch's run
     // and its replay, which does not wait, must allocate alike.
     if (path && ::access(path, F_OK) != 0) {
@@ -1427,7 +1454,7 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         std::fprintf(stderr, "sim - the branch file %s does not start with a salt\n", path);
         std::abort();
     }
-    st.branch_salt = salt->salt;
+    st.branch_salts[k] = salt->salt;
     if (salt->chaos) {
         st.branch_chaos = *salt->chaos;
         st.branch_chaos_set = 1;
@@ -1445,8 +1472,8 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
             st.forced_slow_delay[node] = delay;
         }
     }
-    st.branch_epoch.store(1, std::memory_order_release);
-    sim_logger.info("branch point at {}ms: salt {}{}, {} stalls, {} slow windows", (now - virtual_epoch) / 1'000'000,
+    st.branch_epoch.store(k + 1, std::memory_order_release);
+    sim_logger.info("branch point {} at {}ms: salt {}{}, {} stalls, {} slow windows", k, (now - virtual_epoch) / 1'000'000,
             salt->salt, salt->chaos ? fmt::format(", chaos {}", *salt->chaos) : "", salt->stalls.size(), salt->slows.size());
 }
 
