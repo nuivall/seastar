@@ -132,6 +132,12 @@ uint64_t next_log_seq() noexcept;
 // (the third field of the --sim-decision-log records).
 uint64_t backtrace_from = UINT64_MAX;
 uint64_t backtrace_to = 0;
+// SEASTAR_SIM_CLOCK_BACKTRACE_AT=<from>[-<to>]: a backtrace (on stderr) at
+// every clock read by a reactor while the next decision number of the whole
+// simulation is in that range -- what reads the clock once more in one of
+// two runs whose virtual times drift apart between two decisions.
+uint64_t clock_backtrace_from = UINT64_MAX;
+uint64_t clock_backtrace_to = 0;
 
 // The salt of the branch the simulation took, if it changed since `epoch`
 // (see maybe_branch()).
@@ -462,6 +468,11 @@ void configure(config cfg) {
         char* end;
         backtrace_from = std::strtoull(e, &end, 10);
         backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : backtrace_from;
+    }
+    if (auto e = std::getenv("SEASTAR_SIM_CLOCK_BACKTRACE_AT"); e && *e) {
+        char* end;
+        clock_backtrace_from = std::strtoull(e, &end, 10);
+        clock_backtrace_to = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : clock_backtrace_from;
     }
     internal::current_mode = global_config.mode;
     if (active()) {
@@ -910,8 +921,27 @@ bool advances_time() noexcept {
     return local_engine != nullptr;
 }
 
+void clock_backtrace(int64_t t) noexcept {
+    static thread_local bool inside = false;
+    auto next = state().log_seq.load(std::memory_order_relaxed);
+    if (inside || next < clock_backtrace_from || next > clock_backtrace_to) {
+        return;
+    }
+    inside = true;
+    try {
+        auto bt = fmt::format("{}", current_backtrace());
+        std::fprintf(stderr, "sim - clock read at %lld before decision %llu on node %u: %s\n", (long long)t,
+                (unsigned long long)next, unsigned(global_config.node), bt.c_str());
+    } catch (...) {
+    }
+    inside = false;
+}
+
 [[maybe_unused]] int64_t read_virtual_time() noexcept {
     if (advances_time()) {
+        if (clock_backtrace_from != UINT64_MAX) [[unlikely]] {
+            clock_backtrace(state().virtual_ns.load(std::memory_order_relaxed));
+        }
         return state().virtual_ns.fetch_add(global_config.clock_read_cost.count(), std::memory_order_relaxed)
                 + global_config.clock_read_cost.count();
     }
