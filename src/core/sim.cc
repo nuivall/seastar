@@ -352,101 +352,108 @@ namespace {
 void map_cluster_state();
 }
 
+// Parses without allocating anything that depends on the file's contents:
+// a run starts from a short settings file and its replay from the longer
+// repro file (build-id, expectations, counts), and with the system
+// allocator (sanitizer builds) even a freed allocation moves where later
+// objects land, and so pointer-keyed orders -- the replay diverged.
 config load_repro(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) {
-        throw std::invalid_argument(fmt::format("cannot read repro file {}", path));
-    }
+    // Both computed whether the file names them or not.
+    const std::string build = build_ids();
     config cfg;
     cfg.mode = mode::deterministic;
-    std::string line;
+    cfg.expectations.reserve(1024);
+    cfg.overrides.reserve(1024);
+    cfg.address.reserve(256);
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        throw std::invalid_argument(fmt::format("cannot read repro file {}", path));
+    }
+    char line[1024];
     unsigned lineno = 0;
     bool have_build = false, have_seed = false;
-    while (std::getline(in, line)) {
+    std::exception_ptr ep;
+    while (!ep && std::fgets(line, sizeof(line), f)) {
         ++lineno;
-        if (line.empty() || line[0] == '#') {
+        line[std::strcspn(line, "\n")] = 0;
+        if (!line[0] || line[0] == '#') {
             continue;
         }
-        std::istringstream ls(line);
-        std::string key;
-        ls >> key;
+        char key[64] = {}, a[512] = {}, b[64] = {}, c[64] = {};
+        int n = std::sscanf(line, "%63s %511s %63s %63s", key, a, b, c);
         auto bad = [&] {
-            return std::invalid_argument(fmt::format("{}:{}: malformed line: {}", path, lineno, line));
+            ep = std::make_exception_ptr(std::invalid_argument(fmt::format("{}:{}: malformed line: {}", path, lineno, line)));
         };
-        if (key == "build-id") {
-            std::string ids;
-            ls >> ids;
-            if (ids != build_ids()) {
-                throw std::invalid_argument(fmt::format("{}: written by a different build ({}), this is {}",
-                        path, ids, build_ids()));
+        auto k = std::string_view(key);
+        if (n < 2) {
+            bad();
+        } else if (k == "build-id") {
+            if (build != a) {
+                ep = std::make_exception_ptr(std::invalid_argument(fmt::format("{}: written by a different build ({}), this is {}",
+                        path, a, build)));
             }
             have_build = true;
-        } else if (key == "seed") {
-            ls >> cfg.seed;
+        } else if (k == "seed") {
+            cfg.seed = std::strtoull(a, nullptr, 10);
             have_seed = true;
-        } else if (key == "node") {
-            ls >> cfg.node;
-        } else if (key == "nodes") {
-            ls >> cfg.nodes;
-        } else if (key == "address") {
-            ls >> cfg.address;
-        } else if (key == "chaos") {
-            std::string v;
-            ls >> v;
-            cfg.chaos = std::strtod(v.c_str(), nullptr);
-        } else if (key == "max-timer-jitter-us") {
-            long v;
-            ls >> v;
-            cfg.max_timer_jitter = std::chrono::microseconds(v);
-        } else if (key == "max-io-latency-us") {
-            long v;
-            ls >> v;
-            cfg.max_io_latency = std::chrono::microseconds(v);
-        } else if (key == "clock-read-cost-ns") {
-            long v;
-            ls >> v;
-            cfg.clock_read_cost = std::chrono::nanoseconds(v);
-        } else if (key == "task-cost-ns") {
-            long v;
-            ls >> v;
-            cfg.task_cost = std::chrono::nanoseconds(v);
-        } else if (key == "preempt-check-cost-ns") {
-            long v;
-            ls >> v;
-            cfg.preempt_check_cost = std::chrono::nanoseconds(v);
-        } else if (key == "throw-cost-ns") {
-            long v;
-            ls >> v;
-            cfg.throw_cost = std::chrono::nanoseconds(v);
-        } else if (key == "override") {
+        } else if (k == "node") {
+            cfg.node = std::strtoul(a, nullptr, 10);
+        } else if (k == "nodes") {
+            cfg.nodes = std::strtoul(a, nullptr, 10);
+        } else if (k == "address") {
+            cfg.address = a;
+        } else if (k == "chaos") {
+            cfg.chaos = std::strtod(a, nullptr);
+        } else if (k == "max-timer-jitter-us") {
+            cfg.max_timer_jitter = std::chrono::microseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "max-io-latency-us") {
+            cfg.max_io_latency = std::chrono::microseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "clock-read-cost-ns") {
+            cfg.clock_read_cost = std::chrono::nanoseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "task-cost-ns") {
+            cfg.task_cost = std::chrono::nanoseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "preempt-check-cost-ns") {
+            cfg.preempt_check_cost = std::chrono::nanoseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "throw-cost-ns") {
+            cfg.throw_cost = std::chrono::nanoseconds(std::strtol(a, nullptr, 10));
+        } else if (k == "override") {
+            char value[64] = {};
             config::decision_override o;
-            std::string name, value;
-            ls >> o.shard >> name >> o.index >> value;
-            auto it = std::find(std::begin(stream_names), std::end(stream_names), name);
-            if (it == std::end(stream_names) || value.empty()) {
-                throw bad();
+            unsigned long long index = 0;
+            if (std::sscanf(line, "%*s %u %63s %llu %63s", &o.shard, b, &index, value) != 4) {
+                bad();
+                continue;
+            }
+            auto it = std::find(std::begin(stream_names), std::end(stream_names), std::string_view(b));
+            if (it == std::end(stream_names)) {
+                bad();
+                continue;
             }
             o.s = stream(it - std::begin(stream_names));
-            o.value = std::stoull(value, nullptr, 16);
+            o.index = index;
+            o.value = std::strtoull(value, nullptr, 16);
             cfg.overrides.push_back(o);
-        } else if (key == "drawn") {
+        } else if (k == "drawn") {
             // Information only (see check_and_record()).
             continue;
-        } else if (key == "expect") {
+        } else if (k == "expect") {
             config::expectation e;
-            std::string hash;
-            ls >> e.shard >> e.decisions >> hash;
-            if (hash.empty()) {
-                throw bad();
+            unsigned long long decisions = 0;
+            char hash[64] = {};
+            if (std::sscanf(line, "%*s %u %llu %63s", &e.shard, &decisions, hash) != 3) {
+                bad();
+                continue;
             }
-            e.hash = std::stoull(hash, nullptr, 16);
+            e.decisions = decisions;
+            e.hash = std::strtoull(hash, nullptr, 16);
             cfg.expectations.push_back(e);
         } else {
-            throw bad();
+            bad();
         }
-        if (ls.fail()) {
-            throw bad();
-        }
+    }
+    std::fclose(f);
+    if (ep) {
+        std::rethrow_exception(ep);
     }
     if (!have_seed) {
         throw std::invalid_argument(fmt::format("{}: missing seed", path));
