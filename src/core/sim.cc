@@ -41,6 +41,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <dlfcn.h>
@@ -70,6 +71,10 @@ void release_node_on_exit() noexcept;
 namespace {
 
 config global_config;
+
+// The chaos level: the configured one, or the one a branch set (see
+// maybe_branch()).
+double current_chaos() noexcept;
 
 uint64_t splitmix64(uint64_t& x) noexcept {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
@@ -499,19 +504,19 @@ bool chance(stream s, double probability) noexcept {
 
 
 bool should_shuffle() noexcept {
-    return chance(stream::tasks, global_config.chaos);
+    return chance(stream::tasks, current_chaos());
 }
 
 bool should_skip_smp_poll() noexcept {
-    return chance(stream::smp, 0.5 * global_config.chaos);
+    return chance(stream::smp, 0.5 * current_chaos());
 }
 
 bool should_skip_io_poll() noexcept {
-    return chance(stream::io, 0.5 * global_config.chaos);
+    return chance(stream::io, 0.5 * current_chaos());
 }
 
 std::chrono::nanoseconds timer_jitter() noexcept {
-    if (!chance(stream::timers, 0.25 * global_config.chaos)) {
+    if (!chance(stream::timers, 0.25 * current_chaos())) {
         return {};
     }
     // Log-uniform up to the maximum, so short and long delays are both
@@ -534,7 +539,7 @@ namespace {
     // nearly normal speed (every preemption costs a pass of the event loop
     // and a pacer turn); down to 1..2^5 at chaos 1, to explore
     // interleavings inside tight loops.
-    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    double c = std::clamp(current_chaos(), 0.0, 1.0);
     unsigned min_bits = unsigned(14 * (1 - c));
     unsigned max_bits = 20 - unsigned(15 * c);
     unsigned bits = min_bits + decide(stream::preempt, max_bits - min_bits + 1);
@@ -562,7 +567,7 @@ std::chrono::nanoseconds io_latency() noexcept {
     // writes, e.g. commitlog segment preallocation, must still finish in
     // roughly real time, or they time out.)
     auto max_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(global_config.max_io_latency).count();
-    if (chance(stream::io, 0.1 * global_config.chaos)) {
+    if (chance(stream::io, 0.1 * current_chaos())) {
         return std::chrono::nanoseconds(log_uniform(stream::io, 100'000, std::max<int64_t>(max_ns, 100'000)));
     }
     return std::chrono::nanoseconds(log_uniform(stream::io, 10'000, std::min<int64_t>(max_ns, 100'000)));
@@ -744,6 +749,7 @@ namespace internal {
 // lives in a file mapped by all of them, which the conductor creates
 // zero-filled, so all-zero must be a valid initial state.
 constexpr unsigned max_slots = 1024;
+constexpr unsigned max_nodes = 64;
 
 struct slot_state {
     uint8_t running;
@@ -772,6 +778,13 @@ struct cluster_state {
     // set (at most once).
     uint64_t branch_salt = 0;
     std::atomic<uint32_t> branch_epoch{0};
+    // What else the branch changed: the chaos level from the branch point
+    // on, if set, and per node, a slow network window it forced (until,
+    // and the delay of each message sent in it).
+    uint8_t branch_chaos_set = 0;
+    double branch_chaos = 0;
+    int64_t forced_slow_until[max_nodes] = {};
+    int64_t forced_slow_delay[max_nodes] = {};
     // Set when a node started with --sim-ends-cluster exited: every other
     // node exits at its next turn.
     int32_t stopping = 0;
@@ -792,6 +805,14 @@ cluster_state* shared_state = &local_state;
 
 cluster_state& state() noexcept {
     return *shared_state;
+}
+
+double current_chaos() noexcept {
+    auto& st = state();
+    if (st.branch_chaos_set && st.branch_epoch.load(std::memory_order_acquire)) [[unlikely]] {
+        return st.branch_chaos;
+    }
+    return global_config.chaos;
 }
 
 std::optional<uint64_t> branch_salt_since(uint32_t& epoch) noexcept {
@@ -1321,6 +1342,55 @@ void notify(cluster_state& st) noexcept {
 // whether the salt was there from the start or written while the
 // simulation waited -- e.g. after restoring checkpointed nodes (CRIU,
 // conductor.py --branches): a branch replays from scratch.
+//
+// After the salt, the file may change more from the branch point on, one
+// setting per line (for steering exploration towards stressful
+// continuations; timing only):
+//   chaos X                  the chaos level
+//   stall NODE MS            every shard of the node stalls for MS
+//   slow NODE MS DELAY_MS    the node's network is slow for MS: each
+//                            message it sends takes DELAY_MS more
+// The file must appear whole (written, then renamed into place).
+struct branch_recipe {
+    uint64_t salt = 0;
+    std::optional<double> chaos;
+    std::vector<std::pair<unsigned, int64_t>> stalls;
+    std::vector<std::tuple<unsigned, int64_t, int64_t>> slows;
+};
+
+std::optional<branch_recipe> read_branch_recipe(const char* path) {
+    branch_recipe r;
+    if (!path) {
+        return r;
+    }
+    std::ifstream in(path);
+    std::string key;
+    if (!(in >> key >> r.salt) || key != "salt") {
+        return std::nullopt;
+    }
+    while (in >> key) {
+        if (key == "chaos") {
+            double c;
+            in >> c;
+            r.chaos = c;
+        } else if (key == "stall") {
+            unsigned node;
+            double ms;
+            in >> node >> ms;
+            r.stalls.emplace_back(node, int64_t(ms * 1e6));
+        } else if (key == "slow") {
+            unsigned node;
+            double ms, delay_ms;
+            in >> node >> ms >> delay_ms;
+            r.slows.emplace_back(node, int64_t(ms * 1e6), int64_t(delay_ms * 1e6));
+        } else {
+            std::fprintf(stderr, "sim - unknown setting in the branch file %s: %s\n", path, key.c_str());
+            std::abort();
+        }
+    }
+    return r;
+}
+
 void maybe_branch(cluster_state& st, int64_t now) noexcept {
     static const auto at = [] () -> int64_t {
         auto e = std::getenv("SEASTAR_SIM_BRANCH_AT_MS");
@@ -1330,18 +1400,7 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         return;
     }
     const char* path = std::getenv("SEASTAR_SIM_BRANCH_FILE");
-    auto read_salt = [path] () -> std::optional<uint64_t> {
-        if (!path) {
-            return uint64_t(0);
-        }
-        std::ifstream in(path);
-        std::string key;
-        uint64_t salt;
-        if (in >> key >> salt && key == "salt") {
-            return salt;
-        }
-        return std::nullopt;
-    };
+    auto read_salt = [path] { return read_branch_recipe(path); };
     auto salt = read_salt();
     if (!salt) {
         if (auto f = std::fopen((std::string(path) + ".frozen").c_str(), "w")) {
@@ -1361,9 +1420,27 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         }
         lock(st);
     }
-    st.branch_salt = *salt;
+    st.branch_salt = salt->salt;
+    if (salt->chaos) {
+        st.branch_chaos = *salt->chaos;
+        st.branch_chaos_set = 1;
+    }
+    // The nodes' slots (see my_slot()).
+    unsigned per_node = this_smp_shard_count();
+    for (auto [node, d] : salt->stalls) {
+        for (unsigned s = node * per_node; s < (node + 1) * per_node && s < st.expected; ++s) {
+            st.slots[s].stalled_until = std::max(st.slots[s].stalled_until, now + d);
+        }
+    }
+    for (auto [node, d, delay] : salt->slows) {
+        if (node < internal::max_nodes) {
+            st.forced_slow_until[node] = now + d;
+            st.forced_slow_delay[node] = delay;
+        }
+    }
     st.branch_epoch.store(1, std::memory_order_release);
-    sim_logger.info("branch point at {}ms: salt {}", (now - virtual_epoch) / 1'000'000, *salt);
+    sim_logger.info("branch point at {}ms: salt {}{}, {} stalls, {} slow windows", (now - virtual_epoch) / 1'000'000,
+            salt->salt, salt->chaos ? fmt::format(", chaos {}", *salt->chaos) : "", salt->stalls.size(), salt->slows.size());
 }
 
 // ---- Disruptions -----------------------------------------------------------
@@ -1391,7 +1468,7 @@ thread_local int64_t next_stall_at = -1;
 
 // Called with the state locked by a slot about to give up the turn.
 void maybe_stall(cluster_state& st, unsigned slot) noexcept {
-    double c = std::clamp(global_config.chaos, 0.0, 1.0);
+    double c = std::clamp(current_chaos(), 0.0, 1.0);
     if (c <= 0) {
         return;
     }
@@ -1417,11 +1494,19 @@ thread_local int64_t window_end = 0;
 }
 
 std::chrono::nanoseconds slow_network_delay() noexcept {
-    double c = std::clamp(global_config.chaos, 0.0, 1.0);
-    if (!deterministic() || c <= 0) {
+    if (!deterministic()) {
         return {};
     }
     auto now = virtual_now();
+    // A slow window a branch forced (see maybe_branch()).
+    auto& st = state();
+    if (global_config.node < internal::max_nodes && now < st.forced_slow_until[global_config.node]) [[unlikely]] {
+        return std::chrono::nanoseconds(st.forced_slow_delay[global_config.node]);
+    }
+    double c = std::clamp(current_chaos(), 0.0, 1.0);
+    if (c <= 0) {
+        return {};
+    }
     if (next_window_at < 0) {
         next_window_at = now + disruption_interval(c);
     }
