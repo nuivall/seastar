@@ -1400,11 +1400,13 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         return;
     }
     const char* path = std::getenv("SEASTAR_SIM_BRANCH_FILE");
-    auto read_salt = [path] { return read_branch_recipe(path); };
-    auto salt = read_salt();
-    if (!salt) {
-        if (auto f = std::fopen((std::string(path) + ".frozen").c_str(), "w")) {
-            std::fclose(f);
+    // Waiting allocates nothing (no streams, no strings): a branch's run
+    // and its replay, which does not wait, must allocate alike.
+    if (path && ::access(path, F_OK) != 0) {
+        char frozen[4096];
+        std::snprintf(frozen, sizeof(frozen), "%s.frozen", path);
+        if (int fd = ::open(frozen, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); fd >= 0) {
+            ::close(fd);
         }
         // Not through the logger: its timestamp reads the clock, which moves
         // virtual time, and a replay (whose salt is there from the start)
@@ -1415,10 +1417,15 @@ void maybe_branch(cluster_state& st, int64_t now) noexcept {
         // Not holding the lock while waiting: the simulation stands still
         // anyway, as this slot holds the turn.
         unlock(st);
-        while (!(salt = read_salt())) {
+        while (::access(path, F_OK) != 0) {
             ::usleep(20'000);
         }
         lock(st);
+    }
+    auto salt = read_branch_recipe(path);
+    if (!salt) {
+        std::fprintf(stderr, "sim - the branch file %s does not start with a salt\n", path);
+        std::abort();
     }
     st.branch_salt = salt->salt;
     if (salt->chaos) {
